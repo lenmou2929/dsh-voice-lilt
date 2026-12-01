@@ -220,13 +220,425 @@ window.__ModuleLoader__.load({
         }
         await patchState({ voice, session: store.sessionId }, 'voice', { voice });
       },
+      /**
+       * 1.3.8：播报音色池（`all` / `mine` / `system`）。
+       * 只改"下拉里列哪些音色"，**不动当前嗓子**——所以这里不传 `voice`，也不清任何缓存。
+       */
+      async setVoicePool(pool) {
+        const next = ['all', 'mine', 'system'].includes(pool) ? pool : 'all';
+        await patchState({ voicePool: next }, 'pool');
+      },
+      /**
+       * F8（1.3.13）：唤醒设置。**部分更新**（`{enabled}` / `{word}` / `{threshold}`…），
+       * 宿主归一化后落盘；换词会让宿主重启 KWS worker（关键词是 init 时读进模型的）。
+       */
+      /** F8（1.3.15）：下载唤醒模型（后台任务）。 */
+      async wakeModel() {
+        const res = await getJson('/voice-breeze/wake/model', { method: 'POST' });
+        if (!res.ok) { store.setDiag(`唤醒模型 ${res.status || 'ERR'}`); return; }
+        void pollWakeModel();
+      },
+
+      async setWake(patch) {
+        const body = (patch && typeof patch === 'object') ? patch : {};
+        await patchState({ wake: body }, 'wake', store.state && store.state.wake
+          ? { wake: { ...store.state.wake, ...body } }
+          : undefined);
+      },
+    };
+
+    /**
+     * F8（1.3.15）：下载唤醒模型期间，每 800 ms 刷一次 `/state`（**只在这一件事上**开轮询）。
+     *
+     * 为什么不复用 `/pending` 那 500 ms 的轮：那个只管播放队列，不带 `wakeStatus`；
+     * 而下载是后台任务，不刷就拿不到进度。收尾条件只看 `job.state`，最多 ~4 分钟（300 次）后自停，
+     * 不会变成常驻定时器（坑 60 那类"没人管的后台循环"）。
+     */
+    const pollWakeModel = async () => {
+      for (let i = 0; i < 300; i += 1) {
+        await new Promise((done) => setTimeout(done, 800));
+        const res = await getJson('/voice-breeze/state');
+        if (res.ok) store.setState(res.data);
+        const job = (((store.state || {}).wakeStatus || {}).model || {}).job || {};
+        if (job.state !== 'running') return job.state || 'idle';
+      }
+      return 'timeout';
     };
 
     const POLL_MS = 500; // 多段播报时，越快发现下一段，气口才不会被"还没生成"拖长
+    /* ───────────────── F8（1.3.13）：桌面语音唤醒（客户端这一半） ─────────────────
+     *
+     * 分工（契约见 `03` §2.9.22）：
+     *   ① **听唤醒词**在自己的宿主里做（KWS 子进程），客户端只负责"把 16 kHz 的声音切小段送过去"；
+     *   ② **认话**用 DSH 自己的 `remote.speech`（`ctx.get('remote.speech').transcribe`），音频不出本机；
+     *   ③ **提交**走会话句柄的旁路（`sessions.binding(id).session.prompt(…, 'queue')`），**不碰输入框草稿**。
+     *
+     * 三条必须守住的规矩：
+     *   · 常开麦克风 = 隐私，`wake.enabled` 关掉时**轨道要真的 stop**，不是"只是不处理"；
+     *   · 播报期间**不听**（拍板第 4 条）：`gate` 为真时直接把这一帧丢掉，连 KWS 都不喂；
+     *   · 任何一步失败都只让"这次没唤醒"：写 `client-log`，**绝不进播报链**。
+     */
+    const WAKE_RATE = 16000;
+    const WAKE_CHUNK = 5120;          // 320 ms @16 kHz，与 KWS 模型的 chunk 对齐
+    const WAKE_SPEECH_RMS = 0.012;    // 粗 VAD：够区分说话与底噪就够，别指望它精准
+    /*
+     * 收话窗口的四个数字。
+     *
+     * 关键：**"说完到发出去"= 静音判定 + 尾巴 ≈ 1.6 秒**；下面那两个 6s/42s 管的是"还在说"，不是等待。
+     *  · `WAKE_TAIL_MS`      静音多久算"说完了" —— **这才是你等的时间**（1.2 s）
+     *  · `WAKE_TAIL_PAD_MS`  判定之后再补收一小段，避免最后一个字被切（0.4 s）
+     *  · `WAKE_RENEW_MS`     说话期间每检测到声音就把截止时间续这么久，所以"中途停 3 秒想词"不会被切
+     *  · `WAKE_CAP_MS`       整段最多收多久（抛锚兜底，用户定 42 s）
+     */
+    const WAKE_TAIL_MS = 1200;
+    const WAKE_TAIL_PAD_MS = 400;
+    const WAKE_RENEW_MS = 6000;
+    const WAKE_CAP_MS = 42000;
+    const WAKE_NO_SPEECH_MS = 5000;   // 唤醒后**一直没人开口**就放弃
+    let pluginCtx = null;             // `apply(ctx)` 捕获；**只在真要用的时候读**（挂载期可能是 null，S1 探针见过）
+
+    const wake = {
+      active: false,
+      phase: 'off',        // off | idle | listen | tail | busy | error
+      err: '',
+      actx: null,
+      proc: null,
+      src: null,
+      stream: null,
+      acc: new Float32Array(0),
+      cap: [],
+      gate: false,         // 播报中 = 不听
+      speechMs: 0,
+      silenceMs: 0,
+      capStart: 0,
+      deadline: 0,
+      capLimit: 0,      // capStart + 42 s（整段硬上限）
+      tailUntil: 0,     // 补最后 400 ms 的截止时刻
+      onPhase: null,
+      busy: false,
+      sending: false,   // 上一片 /wake/pcm 还在路上就不再堆
+    };
+
+    const wakeSetPhase = (next, err) => {
+      wake.phase = next;
+      wake.err = err === undefined ? wake.err : err;
+      try { wake.onPhase && wake.onPhase(next); } catch { /* 渲染层的事不管 */ }
+    };
+
+    /** 一声短 beep：合成、不落盘、不走 TTS；用唤醒时那条 `AudioContext`，不额外开设备。 */
+    const wakeBeep = () => {
+      const ctx = wake.actx;
+      if (!ctx) return;
+      try {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = 880;
+        gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.08);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.09);
+      } catch { /* beep 失败不影响主流程 */ }
+    };
+
+    /**
+     * canonical WAV（**转写那一步只认这一种容器**，`16` §3 事实 ⑫）：
+     * 16 kHz / 单声道 / PCM16 / 标准 44 字节头，两处长度字段都按真实字节数写。
+     */
+    const wakeBuildWav = (samples) => {
+      const n = samples.length;
+      const bytes = new Uint8Array(44 + n * 2);
+      const view = new DataView(bytes.buffer);
+      const ascii = (at, text) => { for (let i = 0; i < text.length; i += 1) view.setUint8(at + i, text.charCodeAt(i)); };
+      ascii(0, 'RIFF');
+      view.setUint32(4, bytes.length - 8, true);
+      ascii(8, 'WAVE');
+      ascii(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, WAKE_RATE, true);
+      view.setUint32(28, WAKE_RATE * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      ascii(36, 'data');
+      view.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i += 1) {
+        const v = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+      }
+      return bytes;
+    };
+
+    /** 唤醒词本身不该进正文：去掉开头/结尾的唤醒词与标点。 */
+    const wakeStripWord = (text, word) => {
+      let out = String(text || '').trim();
+      const w = String(word || '').trim();
+      if (w && out.startsWith(w)) out = out.slice(w.length);
+      if (w && out.endsWith(w)) out = out.slice(0, out.length - w.length);
+      return out.replace(/^[\s，,。.、！!？?：:；;]+/, '').replace(/[\s，,。.、]+$/, '').trim();
+    };
+
+    /**
+     * 把一句话**旁路**投给当前会话（`16` §3 事实 ⑪）。
+     *
+     * 为什么不用 `inputActions.setDraft + submit`：那是整体替换，会把用户正打的草稿冲掉。
+     * 这里直接拿会话句柄 `prompt(…, 'queue')`，与按回车走同一条 RPC，草稿一个字都不动。
+     */
+    const wakeSubmit = async (text) => {
+      const message = String(text || '').trim();
+      if (!message) return { ok: false, error: 'empty' };
+      const ctx = pluginCtx;
+      if (!ctx || typeof ctx.get !== 'function') return { ok: false, error: 'no-ctx' };
+      const sessionId = store.sessionId;
+      if (!sessionId) return { ok: false, error: 'no-session' };
+      const sessions = ctx.get('sessions');
+      const binding = sessions && typeof sessions.binding === 'function' ? sessions.binding(sessionId) : null;
+      const session = binding && binding.session;
+      if (!session || typeof session.prompt !== 'function') return { ok: false, error: 'no-session-api' };
+      const sub = typeof session.beginSubmission === 'function'
+        ? session.beginSubmission({ mode: 'queue', text: message, attachments: [] })
+        : null;
+      const out = await session.prompt([{ type: 'text', text: message }], 'queue', undefined, sub && sub.requestId);
+      if (!(out && out.ok)) {
+        // 失败也要说清（`sub.abandon()` 会把那条本地回声撤掉，免得界面留一条假消息）
+        try { sub && sub.abandon && sub.abandon(); } catch { /* 已撤回 */ }
+        return { ok: false, error: String(out && out.error && out.error.message || 'prompt-failed') };
+      }
+      return { ok: true };
+    };
+
+    /** 收话结束：WAV → 转写 → 提交。全程 try/catch，失败只记一条日志。 */
+    const wakeFinish = async (reason) => {
+      if (!(wake.phase === 'listen' || wake.phase === 'tail') || wake.busy) return;
+      wake.busy = true;
+      wakeSetPhase('busy');
+      const chunks = wake.cap;
+      wake.cap = [];
+      // `wake.cap` 是"一帧一帧"的 Float32Array 数组，先拼成一整段再写容器
+      let total = 0;
+      for (const one of chunks) total += one.length;
+      const samples = new Float32Array(total);
+      let at = 0;
+      for (const one of chunks) { samples.set(one, at); at += one.length; }
+      const seconds = samples.length / WAKE_RATE;
+      try {
+        if (seconds < 0.3) { clog(`wake:empty reason=${reason} sec=${seconds.toFixed(2)}`); wakeSetPhase('idle'); return; }
+        const wav = wakeBuildWav(samples);
+        const ctx = pluginCtx;
+        const svc = ctx && typeof ctx.get === 'function' ? ctx.get('remote.speech') : null;
+        if (!svc || typeof svc.transcribe !== 'function') {
+          clog('wake:error 没有 remote.speech（语音输入插件没装/没起来）');
+          wakeSetPhase('error', '需要语音输入插件');
+          return;
+        }
+        // 转写只认 canonical 16 kHz 单声道 PCM16 WAV（`16` §3 事实 ⑫）—— 送 WAV 字节，不送裸 PCM
+        const out = await svc.transcribe({ audioBase64: bytesToBase64(wav), language: 'zh' });
+        const text = out && out.ok && out.value ? String(out.value.text || '') : '';
+        clog(`wake:asr ok=${Boolean(out && out.ok)} sec=${seconds.toFixed(2)} chars=${text.length}`);
+        if (!out || !out.ok) { wakeSetPhase('idle'); return; }
+        const body = wakeStripWord(text, (store.state && store.state.wake && store.state.wake.word) || '轻语在吗');
+        if (!body) { clog('wake:skip 只听到唤醒词'); wakeSetPhase('idle'); return; }
+        const sent = await wakeSubmit(body);
+        clog(`wake:submit ok=${sent.ok} chars=${body.length}${sent.ok ? '' : ' err=' + sent.error}`);
+        if (!sent.ok) setDiag && store.setDiag(`唤醒提交失败：${sent.error}`);
+        wakeSetPhase('idle');
+      } catch (error) {
+        clog('wake:error finish ' + String((error && error.message) || error));
+        wakeSetPhase('idle');
+      } finally {
+        wake.busy = false;
+        // 这一轮收完了，把宿主那边的 KWS 流也丢掉（否则下一句会被上一句的尾巴带偏）
+        try { void fetch('/voice-breeze/wake/reset' + (store.sessionId ? `?session=${encodeURIComponent(store.sessionId)}` : ''), { method: 'POST' }); } catch { /* 忽略 */ }
+      }
+    };
+
+    /** 收话窗口作废（没说话 / 太短）：丢掉音频、回待机，**不调 ASR**。 */
+    const wakeAbort = (reason) => {
+      wake.cap = [];
+      wake.speechMs = 0;
+      wake.silenceMs = 0;
+      clog(`wake:empty reason=${reason}`);
+      wakeSetPhase('idle');
+      try { void fetch('/voice-breeze/wake/reset' + (store.sessionId ? `?session=${encodeURIComponent(store.sessionId)}` : ''), { method: 'POST' }); } catch { /* 忽略 */ }
+    };
+
+    /** 命中唤醒词：短 beep + 开一个收话窗口。 */
+    const wakeOnHit = (keyword) => {
+      if (wake.phase === 'listen' || wake.busy) return;
+      clog(`wake:hit keyword=${keyword}`);
+      wakeBeep();
+      wake.cap = [];
+      wake.speechMs = 0;
+      wake.silenceMs = 0;
+      wake.capStart = Date.now();
+      // 初始截止时间 = 现在 + windowMs（面板里那个 8000，语义是"响完 beep 后等你开口"的耐心）；
+      // 之后只要还在说话就由 WAKE_RENEW_MS 续期，硬顶是 WAKE_CAP_MS。
+      const windowMs = Number((store.state && store.state.wake && store.state.wake.windowMs) || 8000);
+      wake.capLimit = wake.capStart + WAKE_CAP_MS;
+      wake.deadline = Math.min(wake.capStart + windowMs, wake.capLimit);
+      wakeSetPhase('listen');
+    };
+
+    /** 送一段 320 ms 给宿主做唤醒判断；命中就在下一拍开收话。 */
+    const wakeFeed = (int16Samples) => {
+      if (!int16Samples.length) return;
+      // **一次只挂一片** 宿主的 worker 是串行的，堆三片只会让"哪片对应哪次命中"变模糊；
+      // 320 ms 一片、本机往返十几毫秒，丢一两片不影响唤醒（模型自己也带左右上下文）。
+      if (wake.sending) return;
+      wake.sending = true;
+      const url = '/voice-breeze/wake/pcm' + (store.sessionId ? `?session=${encodeURIComponent(store.sessionId)}` : '');
+      const body = new Uint8Array(int16Samples.buffer, int16Samples.byteOffset, int16Samples.byteLength);
+      void fetch(url, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data && data.hit) wakeOnHit(data.keyword);
+          else if (data && data.ok === false && data.error) {
+            // 1.3.14：宿主明说"这一片没听成"（模型不在 / worker 起不来）—— **点必须变红**。
+            // 1.3.13 只把 error 记进 `wake.err`、phase 保持原样，用户看到的是"绿点在听、其实没人听"。
+            if (!wake.err) clog(`wake:feed-fail ${String(data.error).slice(0, 80)}`);
+            wakeSetPhase(wake.active ? 'error' : 'off', data.error);
+          }
+        })
+        .catch(() => { /* 网络抖一下不算故障：下一拍继续 */ })
+        .finally(() => { wake.sending = false; });
+    };
+
+    /** 每 4096 帧回调一次：重采样到 16 kHz → 分段 → （收话窗口里就攒起来） */
+    const wakeOnAudio = (input, rate) => {
+      if (!wake.active || wake.gate) return;
+      // 简单线性重采样：设备给 48k/44.1k 时也能落到 16k（16k 直接跳过）
+      let data = input;
+      if (rate !== WAKE_RATE) {
+        const ratio = rate / WAKE_RATE;
+        const outLen = Math.floor(input.length / ratio);
+        const out = new Float32Array(outLen);
+        for (let i = 0; i < outLen; i += 1) {
+          const at = i * ratio;
+          const i0 = Math.floor(at);
+          const i1 = Math.min(input.length - 1, i0 + 1);
+          out[i] = input[i0] * (1 - (at - i0)) + input[i1] * (at - i0);
+        }
+        data = out;
+      }
+      // 收话窗口：攒音频 + 粗 VAD 断句（`tail` = 已判定说完，只是在补最后 400 ms）
+      if (wake.phase === 'listen' || wake.phase === 'tail') {
+        wake.cap.push(data.slice(0));
+        if (wake.phase === 'tail') {
+          if (Date.now() >= wake.tailUntil) void wakeFinish('tail');
+          return;
+        }
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) sum += data[i] * data[i];
+        const rms = Math.sqrt(sum / Math.max(1, data.length));
+        const ms = (data.length / WAKE_RATE) * 1000;
+        if (rms >= WAKE_SPEECH_RMS) {
+          wake.speechMs += ms;
+          wake.silenceMs = 0;
+          // **续期** 还在说话就把截止时间往后推（上限是 capStart + 42 s）——
+          // 这样"说多久都行（42 秒内）"，而不是"从 beep 起算 8 秒就砍"（那是 1.3.13 第一版的病）。
+          wake.deadline = Math.min(Math.max(wake.deadline, Date.now() + WAKE_RENEW_MS), wake.capLimit);
+        } else if (wake.speechMs > 0) {
+          wake.silenceMs += ms;
+        }
+        // 唤醒之后**一直没人开口**就别硬等
+        if (wake.speechMs === 0 && Date.now() - wake.capStart >= WAKE_NO_SPEECH_MS) { wakeAbort('no-speech'); return; }
+        const saidDone = wake.speechMs > 300 && wake.silenceMs >= WAKE_TAIL_MS;
+        const timedOut = Date.now() > wake.deadline || Date.now() > wake.capLimit;
+        if (saidDone || timedOut) {
+          wake.tailUntil = Date.now() + WAKE_TAIL_PAD_MS;
+          wakeSetPhase('tail');
+          clog(`wake:tail why=${saidDone ? 'silence' : 'window'} speech=${Math.round(wake.speechMs)} silence=${Math.round(wake.silenceMs)}`);
+        }
+      }
+      // 唤醒判断：只在不忙的时候喂（收话/提交期间不判唤醒，避免自我触发）
+      if (wake.phase === 'idle') {
+        const merged = new Float32Array(wake.acc.length + data.length);
+        merged.set(wake.acc, 0);
+        merged.set(data, wake.acc.length);
+        let offset = 0;
+        while (merged.length - offset >= WAKE_CHUNK) {
+          const chunk = merged.subarray(offset, offset + WAKE_CHUNK);
+          const int16 = new Int16Array(WAKE_CHUNK);
+          for (let i = 0; i < WAKE_CHUNK; i += 1) {
+            const v = Math.max(-1, Math.min(1, chunk[i]));
+            int16[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+          }
+          wakeFeed(int16);
+          offset += WAKE_CHUNK;
+        }
+        wake.acc = merged.slice(offset);
+      }
+    };
+
+    /** 开麦克风（只做一次；已开就什么都不做） */
+    const wakeStart = async () => {
+      if (wake.active) return;
+      const st = store.state || {};
+      const cfgWake = st.wake || {};
+      if (!cfgWake.enabled) return;
+      if (st.wakeStatus && st.wakeStatus.installed === false) { wakeSetPhase('error', '唤醒模型没装'); return; }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { wakeSetPhase('error', '浏览器不支持麦克风'); return; }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        const actx = new Ctx({ sampleRate: WAKE_RATE });
+        await actx.resume?.();
+        const src = actx.createMediaStreamSource(stream);
+        const proc = actx.createScriptProcessor(4096, 1, 1);
+        proc.onaudioprocess = (event) => wakeOnAudio(event.inputBuffer.getChannelData(0), actx.sampleRate);
+        src.connect(proc);
+        // 不接到 destination 的话，Chromium 不会回调 onaudioprocess；接上但输出的是静音，听不见
+        proc.connect(actx.destination);
+        wake.actx = actx;
+        wake.src = src;
+        wake.proc = proc;
+        wake.stream = stream;
+        wake.acc = new Float32Array(0);
+        wake.active = true;
+        wakeSetPhase('idle', '');
+        clog(`wake:start rate=${actx.sampleRate} word=${cfgWake.word || ''}`);
+      } catch (error) {
+        wakeSetPhase('error', '麦克风打不开');
+        clog('wake:error getUserMedia ' + String((error && error.message) || error));
+      }
+    };
+
+    /** 关麦克风：**轨道要真的 stop**（隐私） */
+    const wakeStop = () => {
+      const was = wake.active;
+      wake.active = false;
+      wake.phase = 'off';
+      wake.acc = new Float32Array(0);
+      wake.cap = [];
+      try { wake.proc && (wake.proc.onaudioprocess = null); } catch { /* 忽略 */ }
+      try { wake.proc && wake.proc.disconnect(); } catch { /* 忽略 */ }
+      try { wake.src && wake.src.disconnect(); } catch { /* 忽略 */ }
+      try { wake.stream && wake.stream.getTracks().forEach((track) => track.stop()); } catch { /* 忽略 */ }
+      try { wake.actx && wake.actx.close(); } catch { /* 忽略 */ }
+      wake.proc = null; wake.src = null; wake.stream = null; wake.actx = null;
+      wake.sending = false;
+      try { wake.onPhase && wake.onPhase('off'); } catch { /* 忽略 */ }
+      try { void fetch('/voice-breeze/wake/reset' + (store.sessionId ? `?session=${encodeURIComponent(store.sessionId)}` : ''), { method: 'POST' }); } catch { /* 忽略 */ }
+      if (was) clog('wake:stop');
+    };
+
     /**
      * dock 上的旧「↻ 重播 / ⏹ 停止」按钮**先隐藏，但代码保留**。想恢复就把这里改回 true。
      * 消息动作行末尾的 🔊 不受影响——那才是现在常用的重播入口。
      */
+    const bytesToBase64 = (bytes) => {
+      let bin = '';
+      const step = 0x8000;
+      for (let i = 0; i < bytes.length; i += step) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+      return btoa(bin);
+    };
+
     const SHOW_DOCK_REPLAY = true;
 
     /**
@@ -865,6 +1277,7 @@ window.__ModuleLoader__.load({
       }
     };
 
+
     function VoiceBreeze(props) {
       const sessionId = props && props.sessionId ? String(props.sessionId) : '';
       // 宿主状态提到共享仓（store），dock 与操作面板共用同一份；下面保留同名别名，原有逻辑不用改。
@@ -894,12 +1307,60 @@ window.__ModuleLoader__.load({
       const lastItem = useRef(null);
       const stopFlag = useRef(false);
 
+      /*
+       * F8（1.3.13）：唤醒的三条 effect —— 开关、闸门、状态点。
+       *
+       * 都在组件顶层（早退之前），并且**只调模块级函数**，不在这里取 ctx（S1 探针见过挂载期 ctx 为 null）。
+       */
+      const [wakePhase, setWakePhase] = useState('off');
+      // **每次渲染都重挂** dock 会随会话切换重挂，旧闭包的 setter 指向已卸载组件（再也不会亮）
+      wake.onPhase = (next) => setWakePhase(next);
+      const wakeEnabled = Boolean(state.wake && state.wake.enabled);
+      useEffect(() => {
+        if (wakeEnabled) void wakeStart();
+        else wakeStop();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [wakeEnabled]);
+      useEffect(() => {
+        // 拍板第 4 条：**播报期间不听**。这里不是"关麦"，只是把这一帧丢掉（连 KWS 都不喂）。
+        wake.gate = Boolean(isPlaying) || Boolean(state.micMuted);
+      }, [isPlaying, state.micMuted]);
+      /*
+       * 1.3.14：**模型没装就不许开麦**。
+       * `wakeStart()` 里那道守卫只在"开关变化"那一刻求值，而刷新页面是**先挂载、后拿到 `/state`** ——
+       * 那会儿 `wakeStatus` 还没到，守卫等于没判 → 麦开了、绿点亮着，而宿主每片都回"没听成"。
+       * 这里再兜一次：一旦确认 `installed === false`，把已开的麦收回、点变红。
+       */
+      const wakeMissing = Boolean(state.wakeStatus && state.wakeStatus.installed === false);
+      useEffect(() => {
+        if (wakeMissing) {
+          if (wake.active) wakeStop();
+          wakeSetPhase('error', '唤醒模型没装');
+          return;
+        }
+        /*
+         * 反过来也要管：模型**装回来了**（`installed` 由 false 变 true）时自己恢复。
+         * 只管"坏"不管"好"的话，红点会一直挂着等用户去点一次开关 —— 那还是"守卫只求值一次"的同一个病
+         * （`06` 坑 68 的另一半）。这里只在"当前正卡在 error、且麦是关的"时重启，不会来回抖。
+         */
+        if (wakeEnabled && !wake.active && wake.phase === 'error') void wakeStart();
+      }, [wakeMissing]);
+      useEffect(() => () => { wakeStop(); }, []);
+
+
       // 播报音量变了就地生效——正在播的那一段也立刻跟着变，不用等下一段。
       useEffect(() => {
         const el = audio.current;
         if (!el) return;
         try { el.volume = volumeRatio(state.volume); } catch { /* 已卸载 */ }
       }, [state.volume]);
+
+      // 1.3.9（F2）：手动静音（面板按钮）走 `POST /state`，返回就把 store 刷新 —— 这里立刻停/续，
+      // 不用等下一次 `/pending` 轮询（按钮要"点了就停"，等半秒会被当成没反应）。
+      useEffect(() => {
+        if (typeof state.micMuted === 'boolean') applyMicMute(state.micMuted);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [state.micMuted]);
 
       /** 等 <audio> 攒够 N 秒音频再开播：避免流式播放中途垫底/重载。N 由 playOne 按“底数 + 时长加码”算出来。 */
       async function waitBuffered(el, seconds) {
@@ -933,6 +1394,94 @@ window.__ModuleLoader__.load({
           timer = setTimeout(finish, Math.max(2500, seconds * 2000));
         });
       }
+
+      /**
+       * 1.3.11（F2 重做）：**录音时静音**（客户端这一半）—— **常驻生效，没有开关、没有按钮**。
+       *
+       * 为什么重做：1.3.9 让宿主去"猜"录音（订阅会话事件、`type` 命中 voice-input/recording/asr 就静音）。
+       * 实机上 DSH 的语音输入是**纯客户端插件**（`dsh-experimental-client-ui-voice-input` —— MediaRecorder 在渲染进程里录，
+       * 录完才走 `remote.speech.transcribe`），**一条宿主可见的事件都不发** `events.log` 里 `mic:mute` 零条，
+       * 那条路从来没触发过。所以改成在**这一侧**看：DSH 输入条在录音活动时，把活动区从 `<hash>_activity`
+       * 换成 `<hash>_activityExpanded`，父层同时挂 `<hash>_trailingActive`。
+       * **我们只读 class、不改它、也不碰录音插件的任何节点**；认不出（没装插件 / DSH 改了类名）→ 什么都不做，绝不报错。
+       *
+       * 静音只 `pause()` 正在播的那一段：**不丢条目、不重新合成**，恢复后从原位置接着念；
+       * 还在队列里没开播的，等解除再播（`playOne` 里那道闸门）。
+       */
+      const micPaused = useRef(false);   // 最终是否静音（两个来源的并集）
+      const recActive = useRef(false);   // 这一侧观察到的"输入条在录音"
+      const hostMuted = useRef(false);   // 宿主下发的（`POST /state {micMuteMs}`；没有信号源时恒 false）
+      function syncMicMute() {
+        const next = recActive.current || hostMuted.current;
+        if (micPaused.current === next) return;
+        micPaused.current = next;
+        /*
+         * 1.3.12：**留一条时间线**。这个功能只在客户端发生，宿主日志里原本一个字都没有 ——
+         * 1.3.9 那个"假功能"之所以能躺一整天，就是因为"没生效"和"没触发"在日志里长得一样。
+         * 现在改成看得见：`mic:pause` / `mic:resume` 后面带 `rec=`（这一侧观察到录音）与 `host=`（宿主下发）。
+         */
+        try { clog(`mic:${next ? 'pause' : 'resume'} rec=${recActive.current ? 1 : 0} host=${hostMuted.current ? 1 : 0}`); } catch { /* 时间线不该影响播报 */ }
+        const el = audio.current;
+        if (!el) return;
+        try {
+          if (next && !el.paused) {
+            el.pause();
+            setDiag('🎤 你在录音，先闭一下嘴（说完自动接着念）');
+          } else if (!next && el.paused && !el.ended && el.currentTime > 0) {
+            void el.play().catch(() => { /* 续播被拦：交给用户点一下 */ });
+            setDiag('');
+          }
+        } catch { /* 静音失败不影响播报 */ }
+      }
+      function applyMicMute(muted) {
+        hostMuted.current = Boolean(muted);
+        syncMicMute();
+      }
+      /**
+       * 观察输入条的活动区：出现 `<hash>_activityExpanded`（或父层 `_trailingActive`）= 正在录音。
+       * 用 MutationObserver + 150 ms 合并，只扫 class 属性；600 ms 宽限避免切段/转写瞬间抖动当成"说完了"。
+       */
+      useEffect(() => {
+        if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined;
+        let disposed = false;
+        let timer = 0;
+        let offTimer = 0;
+        const hit = () => {
+          try {
+            return Boolean(document.querySelector('[class*="_activityExpanded"], [class*="_trailingActive"]'));
+          } catch { return false; }
+        };
+        const settle = () => {
+          if (disposed) return;
+          if (hit()) {
+            if (offTimer) { clearTimeout(offTimer); offTimer = 0; }
+            if (!recActive.current) { recActive.current = true; syncMicMute(); }
+            return;
+          }
+          if (!recActive.current || offTimer) return;
+          offTimer = setTimeout(() => {
+            offTimer = 0;
+            if (disposed || hit()) return;
+            recActive.current = false;
+            syncMicMute();
+          }, 600);
+        };
+        const observer = new MutationObserver(() => {
+          if (timer) return;
+          timer = setTimeout(() => { timer = 0; settle(); }, 150);
+        });
+        try {
+          observer.observe(document.body, { attributes: true, attributeFilter: ['class'], subtree: true });
+        } catch { return undefined; }
+        settle();
+        return () => {
+          disposed = true;
+          if (timer) clearTimeout(timer);
+          if (offTimer) clearTimeout(offTimer);
+          try { observer.disconnect(); } catch { /* 已卸载 */ }
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, []);
 
       /** 气口段：静默等待 ms，可被「停止」打断。 */
       function quietWait(ms) {
@@ -1013,12 +1562,32 @@ window.__ModuleLoader__.load({
         const wantSec = Math.min(Math.max(baseSec, 0.5 + estSec * 0.15), 4);
         await waitBuffered(el, wantSec);
         if (!alive.current) return false;
+        // 1.3.11：**静音期间不要把下一段开起来** —— 以前只 pause 当前段，队列里的下一段照播，
+        // 于是"录音时静音"在最常见的场景（上一句刚念完、下一句刚入账）等于没做。
+        while (micPaused.current && alive.current && !stopFlag.current) {
+          await quietWait(150);
+          if (el.ended && !el.paused) break;
+        }
+        if (stopFlag.current) return false;
         try {
           await el.play();
         } catch (error) {
           setNow('');
           setBlocked(true);
-          setDiag(`play: ${(error && error.name) || 'blocked'}`);
+          /*
+           * 1.3.1：**别把浏览器原话糊到用户脸上**。
+           *
+           * 以前这里无条件写 `play: ${error.name}` —— 资源不可用时 `<audio>.error` 已经给了
+           * 更准的话（code 4 = 服务器上没有这条），却被这句 `play: NotSupportedError` 盖掉，
+           * 用户只看到一串英文，既不知道发生了什么、也不知道下一步该点哪儿。
+           * 现在按"有没有 media error"分流：有就照它的 code 说人话，没有才是自动播放被拦。
+           */
+          const mediaCode = el.error ? el.error.code : 0;
+          setDiag(mediaCode === 4
+            ? '🔇 这段语音已经不在了（账目过期或服务重启过）· 去「生成」页或历史里再听一次'
+            : mediaCode
+              ? `🔇 这段播不了（media ${mediaCode}）· 点重播再试一次`
+              : '🔇 浏览器拦下了这次自动播放 · 点一下播放按钮');
           return false;
         }
         await new Promise((resolve) => {
@@ -1146,6 +1715,9 @@ window.__ModuleLoader__.load({
               return;
             }
             const data = result.data;
+            // 1.3.9（F2）：静音窗口随每次轮询下发 —— **必须在"没有新条目就 return"之前处理**
+            // （安静的时候恰恰是用户正在说话的时候，那会儿队列是空的）
+            if (data && typeof data.micMuted === 'boolean') applyMicMute(data.micMuted);
             if (since.current === null) {
               // 首次只同步游标：刷新页面不重播历史
               since.current = typeof data.seq === 'number' ? data.seq : 0;
@@ -1230,6 +1802,8 @@ window.__ModuleLoader__.load({
         markPlaying(true, messageId);
         setBlocked(false);
         setDiag('');
+        let played = 0;
+        let failed = 0;
         for (let index = 0; index < list.length; index += 1) {
           if (!alive.current || stopFlag.current) break;
           if (list[index].pauseMs) {
@@ -1239,7 +1813,8 @@ window.__ModuleLoader__.load({
             continue;
           }
           const ok = await playOne(list[index]);
-          if (!ok || stopFlag.current) break;
+          if (!ok || stopFlag.current) { if (!stopFlag.current) failed += 1; break; }
+          played += 1;
           if (index < list.length - 1) {
             const gap = Number(state.segmentGapMs);
             await new Promise((resolve) => setTimeout(resolve, Number.isFinite(gap) && gap >= 0 ? gap : 300));
@@ -1247,6 +1822,13 @@ window.__ModuleLoader__.load({
         }
         playing.current = false;
         markPlaying(false);
+        /*
+         * 1.3.2：**把结果回给调用方**。
+         *
+         * 以前这里什么都不返回，于是"面板生成完那一行"没法知道播没播完（只能写死"正在播…"）。
+         * `stopped` 与 `failed` 要分开：用户亲手停的不算失败，失败也不该被说成"播放完毕"。
+         */
+        return { played, failed, stopped: stopFlag.current === true };
       }, [markPlaying, state.segmentGapMs]);
 
       /**
@@ -1332,14 +1914,38 @@ window.__ModuleLoader__.load({
       // 客户端轮：**排到整排最后**——选项在输入框下方时，顺序是
       // 「开关 → 模式 → 强度 → 朗读 → 音色 → 重播」，以前它挤在模式左边。
       if (SHOW_DOCK_REPLAY) {
+        /*
+         * F8（1.3.13 / 拍板第 6 条）：唤醒状态**只借这个小图标表达**，不新增任何控件。
+         * 小点的颜色：灰=关；绿=在听（待唤醒）；蓝=正在收话；橙=正在转写/提交；红=出错。
+         * 点本身不接交互（点了也不会开/关，免得误触把麦克风关掉）—— 开关在面板那张卡上。
+         */
+        const WAKE_DOT = {
+          off: '#9aa0a6', idle: '#34c759', listen: '#0a84ff', tail: '#0a84ff', busy: '#ff9f0a', error: '#ff3b30',
+        };
+        const dot = wakeEnabled
+          ? h('span', {
+            key: 'wake-dot',
+            style: {
+              position: 'absolute',
+              top: 1,
+              right: 1,
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: WAKE_DOT[wakePhase] || WAKE_DOT.off,
+              boxShadow: '0 0 0 1px var(--dsw-alias-bg-base)',
+              pointerEvents: 'none',
+            },
+          })
+          : null;
         children.push(h('button', {
           key: 'replay',
           type: 'button',
-          style: { ...S.btn, padding: '1px 6px' },
+          style: { ...S.btn, padding: '1px 6px', position: 'relative' },
           onClick: () => { if (isPlaying) stop(); else void replay(); },
           title: isPlaying ? '正在播报，点一下立刻停止' : '重播最新一轮（用缓存，不重新合成）',
           'aria-label': isPlaying ? '停止播报' : '重播最新一轮',
-        }, isPlaying ? '⏹' : speakerIcon(12, 18)));
+        }, isPlaying ? '⏹' : speakerIcon(12, 18), dot));
       }
 
       if (blocked) {
@@ -1438,10 +2044,35 @@ window.__ModuleLoader__.load({
           { id: 'exit-multivoice', label: '↩ 退出多音色（回到单音色）' },
         ];
       } else if (notBreeze) {
+        /*
+         * 1.3.7：**云端引擎的音色也在 dock 里选**。
+         *
+         * 以前这一支只写一句指路（「音色在面板「引擎」页里选」），是因为这个下拉一直列的是本机
+         * BreezeTTS 声音库 —— 那些 id 发给云端只会被换掉。现在宿主在 `/state.engine` 里带上了
+         * **这家自己的** `items`（「我的」排前面 + 拉到的清单 + 预置），于是这里能列出真正发得出去的 id。
+         * 拿不到清单（`voiceMode==='manual'`、`items` 为空）时**仍然退回原来那句指路**，行为不变。
+         */
+        const cloudVoices = (Array.isArray(eng.items) ? eng.items : []).map((one) => String(one || '').trim()).filter(Boolean);
+        const mineSet = new Set((eng.voiceGroups && Array.isArray(eng.voiceGroups.mine)) ? eng.voiceGroups.mine : []);
         options = [
           { id: 'enter-multivoice', label: `🎭 多音色扮演${sceneInfo.ids.length ? `（${sceneInfo.active} · ${state.castSize || 0} 个音色）` : '（本场景没有音色表）'}` },
-          { id: '', label: `（音色在面板「引擎」页里选：${eng.label || eng.id}）`, disabled: true },
+          ...(cloudVoices.length
+            ? cloudVoices.map((id) => ({
+              id,
+              label: `${mineSet.has(id) ? '★ ' : ''}${id}${eng.defaultVoice && eng.defaultVoice === id ? ' · 引擎默认' : ''}`,
+            }))
+            : [{ id: '', label: `（音色在面板「引擎」页里选：${eng.label || eng.id}）`, disabled: true }]),
         ];
+        // 会话里记着的那把不在**当前这一池**里时照实标出来，别让下拉"看起来选中了"
+        if (cloudVoices.length && current && cloudVoices.indexOf(current) < 0) {
+          const inMine = mineSet.has(current);
+          const sysSet = new Set((eng.voiceGroups && Array.isArray(eng.voiceGroups.system)) ? eng.voiceGroups.system : []);
+          const elsewhere = inMine || sysSet.has(current);
+          options.push({
+            id: current,
+            label: `${current}（${elsewhere ? '不在当前音色池' : '本机音色，这家可能不认识'}）`,
+          });
+        }
       } else {
         // 去掉下拉里的「设计音色」（听感差、出过大妈音；要设计音色直接对话里说）。
         // 只删入口——cast.json 里"只写 tone 不写 voice"的设计模式仍按协议保留（开发记录 方式 B）。
@@ -1455,20 +2086,34 @@ window.__ModuleLoader__.load({
           options.push({ id: current, label: voices.length ? `${current}(缺失)` : current });
         }
       }
+      // 云端但这家**没给清单**时，除了那句指路没有任何可选项 —— 这时才把数值压成空（避免"看起来选中了"）
+      const cloudPickable = notBreeze && options.some((o) => o.id && !o.disabled);
       children.push(h('select', {
         key: 'voice',
         style: selStyle,
-        value: multiVoice ? `scene:${sceneInfo.active}` : (notBreeze ? '' : current),
+        value: multiVoice ? `scene:${sceneInfo.active}` : ((notBreeze && !cloudPickable) ? '' : current),
         title: multiVoice
           ? '选场景：连同这一局的角色卡与音色表一起换'
-          : (notBreeze ? '云端引擎的音色在面板「引擎」页里选' : '选音色；第一项「多音色扮演」进入分角色演出'),
+          : (notBreeze
+            ? (cloudPickable
+              ? `选音色（${eng.label || eng.id} 的清单，改完下一句生效；★ = 我的复刻/设计）`
+              : '这家引擎没提供音色清单，音色只能在面板「引擎」页里填')
+            : '选音色；第一项「多音色扮演」进入分角色演出'),
         onFocus: () => { if (!notBreeze) void api.loadVoices(); },
         onChange: (event) => {
           const next = event.target.value;
-          if (notBreeze && !next) return; // 说明项不是可选项
+          if (!next) return; // 说明项不是可选项
           void api.pickVoice(next);
         },
       }, options.map((o) => h('option', { key: o.id || 'design', value: o.id, disabled: Boolean(o.disabled) }, o.label))));
+
+      /*
+       * 1.3.8：**播报音色池那一格不放在这里**。
+       * 它要常驻「选项」页（不跟「选项位置」走，跟播报音量那张卡同一个待遇）——
+       * 放在 Controls 里的话，`controlsInPanel=false` 时选项页只剩一句"选项在下面"，
+       * 用户就找不到这一格了。见 `voicePoolCard()`。
+       */
+
 
       return h('span', {
         style: {
@@ -1587,17 +2232,6 @@ window.__ModuleLoader__.load({
         }, 200);
       };
       /** 松手 / 键盘调整 / 失焦：立刻落盘，不等那 200 ms。 */
-      /*
-       * T5（1.2.0）：片长的草稿值。`null` = 没在改（显示宿主的值），改完 blur/回车才落盘。
-       */
-      const [chunkDraft, setChunkDraft] = useState(null);
-      const commitChunk = () => {
-        if (chunkDraft === null) return;
-        const raw = String(chunkDraft).trim();
-        const next = raw === '' ? 0 : Math.min(400, Math.max(0, Math.round(Number(raw) || 0)));
-        setChunkDraft(null);
-        void patchState({ chunkChars: next }, '切片片长');
-      };
       const commitVolume = () => {
         if (volTimer.current) { clearTimeout(volTimer.current); volTimer.current = null; }
         if (volDraft === null) return;
@@ -1862,6 +2496,9 @@ window.__ModuleLoader__.load({
       const [genInfo, setGenInfo] = useState(null);   // {dir, items, last}
       const [genCaps, setGenCaps] = useState(null);   // /engine 的 caps —— 与「引擎」页同源，不按域名猜
       const [genVoices, setGenVoices] = useState([]); // 当前引擎的音色清单（面板里只做候选，可自由填）
+      // 1.3.6：音色库分档 —— 系统音色 327 条 vs 我的（复刻+设计）几条，混在一个下拉里等于把新的藏起来
+      const [genGroups, setGenGroups] = useState({ system: [], mine: [] });
+      const [genVoiceLib, setGenVoiceLib] = useState('mine');
       const [genDir, setGenDir] = useState('');       // 输出目录（输入框里的值）
       const [genForm, setGenForm] = useState(EMPTY_GEN_FORM);
       const [genMsg, setGenMsg] = useState('');
@@ -1893,6 +2530,14 @@ window.__ModuleLoader__.load({
       const [genBatch, setGenBatch] = useState('');
       const [genBatchOpen, setGenBatchOpen] = useState(false);
       const [genDrag, setGenDrag] = useState('');
+      // A5-2（1.3.4）：引擎页「声音管理」的删除二次确认 —— 同一条点第二下才真删，4 秒自己取消。
+      // 官方明说**删除后该 voice_id 永久失效**，所以这套手感必须与垃圾桶/音频删除一致。
+      const [engVoiceDel, setEngVoiceDel] = useState('');
+      useEffect(() => {
+        if (!engVoiceDel) return undefined;
+        const timer = setTimeout(() => setEngVoiceDel(''), 4000);
+        return () => clearTimeout(timer);
+      }, [engVoiceDel]);
       // G5（1.0.9）：垃圾桶「清空」的二次确认（与音频删除同一套手感，4 秒自己取消）
       const [genTrashDel, setGenTrashDel] = useState(false);
 
@@ -1910,6 +2555,7 @@ window.__ModuleLoader__.load({
           // 1.2.2：`/engine.items` 是 `string[]`，**必须归一化**（否则下拉里全是空白项）
           const items = normVoiceList(eng.data && eng.data.items);
           setGenVoices(items);
+          setGenGroups((eng.data && eng.data.voiceGroups) || { system: [], mine: [] });
           // 本机引擎的音色清单是**异步拉的**（`/v1/voices` 缓存 60 s）：刚启动时 `/engine.items` 可能是空的，
           // 于是生成页会退化成"手填音色 id"。这里补一次 `/voices`，本机用户就能直接选。
           if (!items.length && (!caps || caps.kind === 'breeze')) {
@@ -2036,12 +2682,22 @@ window.__ModuleLoader__.load({
         }
         const item = (result.data && result.data.item) || null;
         const play = (result.data && result.data.play) || null;
-        setGenMsg(item
-          ? `已换声 ${item.file}（${prettyDuration(item.durationMs) || '时长未知'}，${prettyBytes(item.bytes)}），正在播…`
-          : '已换声，正在播…');
+        // 1.3.2：和「生成」那条一样 —— 播完之后这行要改口，别一直挂着"正在播…"
+        const base = item
+          ? `已换声 ${item.file}（${prettyDuration(item.durationMs) || '时长未知'}，${prettyBytes(item.bytes)}）`
+          : '已换声';
+        setGenMsg(`${base}，正在播…`);
+        let heard = null;
         if (play && play.url && bus.handlers) {
-          await bus.handlers.playItems([{ id: play.id, url: play.url, chars: 0 }], '');
+          heard = await bus.handlers.playItems([{ id: play.id, url: play.url, chars: 0 }], '');
         }
+        setGenMsg(!heard
+          ? base
+          : heard.stopped
+            ? `${base} · 已停止`
+            : heard.failed
+              ? `${base} · 没播出来（下面那行写了原因）`
+              : `${base} · 播放完毕`);
         await loadGen();
       }, [loadGen]);
       const submitGen = useCallback(async () => {
@@ -2096,13 +2752,37 @@ window.__ModuleLoader__.load({
         }
         const item = (result.data && result.data.item) || null;
         const play = (result.data && result.data.play) || null;
-        setGenMsg(item
-          ? `已生成 ${item.file}（${prettyDuration(item.durationMs) || '时长未知'}，${prettyBytes(item.bytes)}），正在播…`
-          : '已生成，正在播…');
-        // 生成后自动播一遍（走与播报同一个播放器，音量/停止都跟着全局）
-        if (play && play.url && bus.handlers) {
-          await bus.handlers.playItems([{ id: play.id, url: play.url, chars: text.length }], '');
+        /*
+         * 1.3.6：**造完就切到「我的」并选中它**。
+         * 以前造完只把 id 写进清单，下拉还停在「系统」那一档 —— 328 条里翻不到，等于没造。
+         */
+        const newVoiceId = String((result.data && result.data.voiceId) || '').trim();
+        if (newVoiceId) {
+          setGenVoiceLib('mine');
+          setGenForm((prev) => ({ ...(prev || {}), voice: newVoiceId }));
         }
+        /*
+         * 1.3.2：**状态行要跟着播放结束改口**。
+         *
+         * 老写法在开播前就把"正在播…"写死，而这一行之后没人再改 —— 播完了还挂着"正在播…"，
+         * 用户以为卡住了（截图里 `已生成 莉拉-3.wav（5.5 秒，344 KB），正在播…` 一直不动）。
+         * 现在把"开播前"和"播完之后"分成两句，播完按 `runGroup` 的回执分三种说法。
+         */
+        const base = item
+          ? `已生成 ${item.file}（${prettyDuration(item.durationMs) || '时长未知'}，${prettyBytes(item.bytes)}）`
+          : '已生成';
+        setGenMsg(`${base}，正在播…`);
+        let heard = null;
+        if (play && play.url && bus.handlers) {
+          heard = await bus.handlers.playItems([{ id: play.id, url: play.url, chars: text.length }], '');
+        }
+        setGenMsg(!heard
+          ? base
+          : heard.stopped
+            ? `${base} · 已停止`
+            : heard.failed
+              ? `${base} · 没播出来（下面那行写了原因）`
+              : `${base} · 播放完毕`);
         await loadGen();
         } finally {
           submitLock.current = false;
@@ -2228,6 +2908,11 @@ window.__ModuleLoader__.load({
         ...(Array.isArray(extra) ? extra : (extra ? [extra] : [])),
       ]);
       const hint = (key, text, strong) => h('div', { key, style: strong ? U.hintStrong : U.hint }, text);
+      /* 1.3.15：语音唤醒卡上那几小块文字（页面上只留状态，所以样式要小一号） */
+      const WAKE_TXT_IDLE = { fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' };
+      const WAKE_TXT_OK = { fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-state-success-primary)' };
+      const WAKE_TXT_WARN = { fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-state-error-primary)' };
+      const WAKE_LABEL = { fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)', flex: '0 0 auto' };
       /** 状态点：绿=正常、灰=关闭/待机、红=异常（与 dock 上那个开关前的点同一套颜色） */
       const dotStyle = (kind) => ({
         width: 7,
@@ -2398,14 +3083,25 @@ window.__ModuleLoader__.load({
               }, MODE_LABEL[one] || one)),
             ]) : null,
             modes.length > 1 ? hint('mh', mode === 'design'
-              ? '设计声：不给音色，照下面那段描述现造一把嗓子；同 seed 可复现。引导 4。'
+              /*
+               * 1.3.7：设计档有两套完全不同的语义，**照能力位分流、不猜 kind** 
+               *  - `caps.designEndpoint`（MiniMax）：描述 → 一把新 voice_id + 一段试听，代价是一次真请求；
+               *  - 否则（本机 breeze）：描述直接当"音色"合成一段音频，一步到位。
+               * 以前两档共用一句文案，云端用户会以为"描述+文本"只是试听，不知道主产物是新音色 id。
+               */
+              ? (caps.designEndpoint
+                ? `设计声（造音色）：描述 → 一把**新嗓子**，试听文本 ≤${Number(caps.previewMaxChars) || 500} 字；`
+                  + '造好的 id 会当场进下面「我的」档并选中，可直接拿去用。'
+                : '设计声：不给音色，照下面那段描述现造一把嗓子；同 seed 可复现。引导 4。')
               : (mode === 'clone'
                 ? '克隆声：只换嗓子、不带指令（要语气请切「指挥语气」）。引导 1。'
                 : (mode === 'changer'
                   ? '变声：拿一段已有录音换成目标音色，保留内容与节奏；KEEP MELODY 0 说话 / 1~2 唱歌。'
                   : '指挥语气：在给定音色上按指令演。引导 2.5，3 以上易刺耳。'))) : null,
-            hint('d', `这一页产出的是**文件**（只出 wav）。当前引擎：${caps.kind || 'breeze'}，单次最多 ${maxChars} 字；`
-              + '生成完会自动播一遍。想改全局音色/风格还是去「引擎」页，这里只影响这一次。'),
+            // 1.3.15：只留"当前引擎 + 单次上限"。
+            // 其余三句（只出 wav / 生成完自动播 / 去引擎页改全局）都删了 —— 前两句是行为不是信息，
+            // 第三句在「引擎」页的入口本来就在旁边。
+            hint('d', `当前引擎：${caps.kind || 'breeze'} · 单次最多 ${maxChars} 字`),
             /*
              * B3：变声的**源音频**（三入口里面板能用的两个）。
              * 第三个「工具传本机路径」只对模型开放 —— 浏览器端不该有能力让宿主读任意本机文件。
@@ -2467,18 +3163,47 @@ window.__ModuleLoader__.load({
                * 2026-11-17 用户定：**该模式没有的控件直接不渲染，不置灰** —— 置灰既占地方又像坏了。
                * 设计声不需要音色（模式那行已经说明"不给音色"），所以这一格整个空出来给文件名。
                */
-              mode === 'design' ? null : (genVoices.length ? h('select', {
-                key: 'voice',
-                value: form.voice,
-                onChange: (event) => upd({ voice: event.target.value }),
-                style: { ...INPUT_STYLE, flex: '1 1 180px' },
-              }, [
-                h('option', { key: '', value: '' }, '音色：用当前会话音色'),
-                ...genVoices.map((one) => h('option', {
-                  key: one.id,
-                  value: one.id,
-                }, one.name && one.name !== one.id ? `${one.name} · ${one.id}` : one.id)),
-              ]) : h('input', {
+              /*
+               * 1.3.6：**音色库分档**。
+               *
+               * 用户的原话：MiniMax 自带 300+ 系统音色，把「我的设计」混在同一个下拉里，
+               * 想找自己造的那一把等于大海捞针（328 条里它排在最后）。
+               * 所以这里加一个「库」切换：**我的**（复刻 + 设计，宿主 `voiceGroups.mine`）/ **系统**（其余）。
+               * 造完音色会自动切到「我的」并选中它 —— 造了就能立刻用。
+               */
+              mode === 'design' ? null : (genVoices.length ? (() => {
+                const mineSet = new Set(((genGroups && genGroups.mine) || []).map(String));
+                const mineVoices = genVoices.filter((one) => mineSet.has(String(one.id)));
+                const sysVoices = genVoices.filter((one) => !mineSet.has(String(one.id)));
+                const shown = genVoiceLib === 'mine' ? mineVoices : sysVoices;
+                return h('div', {
+                  key: 'voice',
+                  style: { display: 'flex', gap: 6, alignItems: 'center', flex: '1 1 100%', minWidth: 0 },
+                }, [
+                  h('div', { key: 'lib', style: { display: 'flex', gap: 2, flex: '0 0 auto' } },
+                    [['mine', `我的（${mineVoices.length}）`], ['system', `系统（${sysVoices.length}）`]].map(([lib, label]) => h('button', {
+                      key: lib,
+                      type: 'button',
+                      style: {
+                        ...U.btnTiny,
+                        ...(genVoiceLib === lib ? { background: 'var(--dsw-alias-bg-l2, #eef2ff)', borderColor: 'currentcolor' } : null),
+                      },
+                      onClick: () => setGenVoiceLib(lib),
+                    }, label))),
+                  h('select', {
+                    key: 'sel',
+                    value: form.voice,
+                    onChange: (event) => upd({ voice: event.target.value }),
+                    style: { ...INPUT_STYLE, flex: '1 1 180px', minWidth: 0 },
+                  }, [
+                    h('option', { key: '', value: '' }, '音色：用当前会话音色'),
+                    ...shown.map((one) => h('option', { key: one.id, value: one.id },
+                      one.name && one.name !== one.id ? `${one.name} · ${one.id}` : one.id)),
+                    shown.length ? null : h('option', { key: '__empty', value: '', disabled: true },
+                      genVoiceLib === 'mine' ? '（这库里还没有音色，去引擎页造一把）' : '（系统库是空的，去引擎页拉一次清单）'),
+                  ]),
+                ]);
+              })() : h('input', {
                 key: 'voice',
                 value: form.voice,
                 placeholder: '音色 id（这家不提供清单，可留空）',
@@ -2736,7 +3461,8 @@ window.__ModuleLoader__.load({
                 onClick: () => void loadGen(),
               }, '刷新'),
             ]),
-            hint('d', info ? `输出目录：${info.dir}（重名自动加 -1/-2，不覆盖已有文件；删除会挪进插件的 gen-trash）` : '读取中…'),
+            // 1.3.15：括号里那三条（重名 -1/-2 / 不覆盖 / 删除进 gen-trash）删掉，只留目录本身。
+            hint('d', info ? `输出目录：${info.dir}` : '读取中…'),
             /*
              * G5（1.0.9）：垃圾桶状态 + 手动清空。
              *
@@ -2924,6 +3650,12 @@ window.__ModuleLoader__.load({
         const providers = (info && info.providers) || [];
         const isBreeze = !info || info.active === 'breeze';
         const items = (info && info.items) || [];
+        /*
+         * 1.3.7：**"能不能删音色"读能力位，不猜域名**。
+         * `03` §2.9.17 一直这么写，但 `/engine` 快照以前没带 `caps.canDeleteVoice`，
+         * 于是界面只能"有 group 就摆删除按钮" —— 换一家不支持删除的引擎就会点出一个必然失败的按钮。
+         */
+        const canDeleteVoice = Boolean(info && info.caps && info.caps.canDeleteVoice);
         const form = engForm;
         const rowStyle = { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' };
 
@@ -3153,6 +3885,105 @@ window.__ModuleLoader__.load({
                   }, '拉取清单'),
                 ]),
               ]),
+              /*
+               * ───────── A5-2（1.3.4）：声音管理 ─────────
+               *
+               * 这一块回答三个问题：这家的音色**有哪些**（分三类）、**叫什么**、**哪些能删**。
+               * 官方限制写在标题里：系统音色只读；复刻 / 设计两类可删，**删了永久失效**。
+               * 数据来源就是上面「拉取清单」拉到的那份 `items`（宿主已按三类映射），没拉过这里就是空的。
+               */
+              (() => {
+                if (!voiceList.length) return null;
+                const groups = [
+                  ['system', '系统音色（只读）'],
+                  ['cloning', '我的复刻（可删）'],
+                  ['generation', '我的设计（可删）'],
+                ];
+                const doDelete = async (one) => {
+                  if (!form || !form.id) return;
+                  setEngVoiceDel('');
+                  setEngBusy(true);
+                  try {
+                    const result = await getJson('/voice-breeze/engine/voice', {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({
+                        id: form.id,
+                        voiceId: one.id,
+                        voiceType: one.group === 'cloning' ? 'voice_cloning' : 'voice_generation',
+                      }),
+                    });
+                    if (result.ok) {
+                      setVoiceList((prev) => prev.filter((row) => row.id !== one.id));
+                      setEngMsg(`已删除 ${one.id}（不可恢复）· 生成页的音色下拉也跟着更新`);
+                      void loadEngine();
+                    } else {
+                      setEngMsg(`删除失败：${(result.data && result.data.error) || result.status || ''}`);
+                    }
+                  } finally {
+                    setEngBusy(false);
+                  }
+                };
+                return h('div', {
+                  key: 'voice-manage',
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                    borderTop: '1px solid var(--dsw-alias-border-l1, #e5e7eb)',
+                    paddingTop: 6,
+                  },
+                }, [
+                  h('div', { key: 't', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                    `声音管理 · ${voiceList.length} 条（系统音色只读；复刻/设计${canDeleteVoice ? '可删，删了不可恢复' : '这家不支持删除'}）`),
+                  ...groups.map(([group, label]) => {
+                    const rows = voiceList.filter((one) => (one.group || '') === group);
+                    if (!rows.length) return null;
+                    return h('details', { key: group, open: group !== 'system', style: { fontSize: 11 } }, [
+                      h('summary', { key: 's', style: { cursor: 'pointer' } }, `${label} · ${rows.length}`),
+                      h('div', { key: 'b', style: { display: 'flex', flexDirection: 'column', gap: 3, marginTop: 4 } },
+                        rows.map((one) => h('div', {
+                          key: one.id,
+                          style: { display: 'flex', alignItems: 'center', gap: 6 },
+                        }, [
+                          h('span', {
+                            key: 'n',
+                            title: one.desc ? `${one.id}\n${one.desc}` : one.id,
+                            style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                          }, one.desc || (one.name && one.name !== one.id ? one.name : one.id)),
+                          h('span', {
+                            key: 'id',
+                            style: {
+                              flex: '0 0 auto',
+                              maxWidth: '42%',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              color: 'var(--dsw-alias-label-secondary)',
+                              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                            },
+                          }, one.id),
+                          (group === 'system' || !canDeleteVoice) ? null : (engVoiceDel === one.id
+                            ? h('button', {
+                              key: 'd2',
+                              type: 'button',
+                              style: { ...U.btnTiny, ...U.btnDanger },
+                              onClick: () => void doDelete(one),
+                            }, '确认删除?')
+                            : h('button', {
+                              key: 'd1',
+                              type: 'button',
+                              style: U.btnTiny,
+                              disabled: engBusy,
+                              title: '删了就没了（官方：该 voice_id 永久失效）',
+                              onClick: () => setEngVoiceDel(one.id),
+                            }, '删除')),
+                        ])),
+                      ),
+                    ]);
+                  }),
+                ]);
+              })(),
               // ───────── （P2）：这一家的"风格" ─────────
               // 口径：**只显示这家真认识的字段**（能力表在宿主侧，这里按 kind 粗判就够了）。
               // 留空 = 用厂商默认；数值越界由宿主 `coerceStyle()` 夹到位，这里不做二次校验。
@@ -3454,7 +4285,6 @@ window.__ModuleLoader__.load({
             ]) : null,
             card('where', [
               cardHead('h', '选项位置'),
-              hint('d', '决定「模式 / 强度 / 朗读 / 音色」选项位置在哪。'),
               h('div', { key: 'seg', style: { display: 'flex', gap: 8, flexWrap: 'wrap' } }, [
                 h('button', {
                   key: 'dock',
@@ -3475,12 +4305,54 @@ window.__ModuleLoader__.load({
 
             inPanel ? card('ctls', [
               cardHead('h', '播报选项'),
-              hint('d', '只影响“怎么说”，不影响聊天正文。'),
-              divider('dv'),
+              // 1.3.15：说明句与那条分隔线都去掉——标题下面直接是控件
               h(Controls, { key: 'row', variant: 'panel' }),
-            ]) : card('ctls-off', [
-              hint('d', '选项现在在输入框下方；切成「悬浮框中」就搬到这里。'),
-            ]),
+            ]) : null,
+
+            /*
+             * ───────── 1.3.8：播报音色池 ─────────
+             *
+             * 云端引擎（MiniMax）的音色分两类：「我的」= 自己造/复刻的，「系统」= 官方那 300+ 条。
+             * 全混在一个下拉里时，刚造的那把会被 328 条挤到最后；
+             * 生成页已经有「我的 / 系统」两档按钮，但那只管**生成**，播报（输入框下面那个下拉）还得翻。
+             * 这一格就是播报侧的同一件事，点名要的。
+             *
+             * **常驻**在这里（跟「播报音量」同一个待遇）：不跟「选项位置」走 —— 否则切成
+             * 「输入框下方」时选项页只剩一句提示，这一格就找不到了。
+             * breeze 没有分组（`pools` 全 0）→ 整块不渲染，页面上一个字都不出现。
+             */
+            (() => {
+              const eng = state.engine;
+              if (!eng || !eng.kind || eng.kind === 'breeze') return null;
+              const counts = eng.pools || { all: 0, mine: 0, system: 0 };
+              const pool = ['all', 'mine', 'system'].includes(eng.voicePool) ? eng.voicePool : 'all';
+              const POOL_LABEL = { all: '全部', mine: '我的', system: '系统' };
+              return card('pool', [
+                cardHead('h', '播报音色池'),
+                hint('d', `当前引擎（${eng.label || eng.id}）的音色分两类：「我的」是自己造/复刻的，`
+                  + `「系统」是官方那 ${counts.system} 条。这一格只决定输入框下面那个下拉里**列哪些**，`
+                  + '不改变现在用的那把嗓子。'),
+                h('select', {
+                  key: 'sel',
+                  value: pool,
+                  'aria-label': '播报音色池',
+                  style: { ...INPUT_STYLE, width: '100%' },
+                  onChange: (event) => { void api.setVoicePool(event.target.value); },
+                }, [
+                  h('option', { key: 'all', value: 'all' }, `全部（${counts.all}）· 我的排在前面`),
+                  h('option', {
+                    key: 'mine', value: 'mine', disabled: !counts.mine,
+                  }, `我的（${counts.mine}）${counts.mine ? '' : ' · 还没造过音色'}`),
+                  h('option', {
+                    key: 'system', value: 'system', disabled: !counts.system,
+                  }, `系统（${counts.system}）${counts.system ? '' : ' · 还没拉取清单'}`),
+                ]),
+                eng.poolFallback && pool !== 'all'
+                  ? hint('fb', `「${POOL_LABEL[pool]}」这一池是空的，先按全部给你列。`
+                    + '去「引擎」页点一次「拉取清单」，或用「生成」页的「设计」档造一把。')
+                  : null,
+              ]);
+            })(),
 
             // 播报音量**常驻**面板——不管「选项位置」切到哪边，这一块都留在这里
             // 。
@@ -3494,7 +4366,8 @@ window.__ModuleLoader__.load({
                   color: 'var(--dsw-alias-label-primary)',
                 },
               }, `${shownVol}%`)),
-              hint('d', '只调这一侧的声音大小；0% 是静音，播报本身还在跑。'),
+              // 1.3.15：说明句删掉——滑块旁边就是百分比，0% 停声是常识
+
               h('input', {
                 key: 'slider',
                 type: 'range',
@@ -3516,37 +4389,74 @@ window.__ModuleLoader__.load({
             ]),
 
             /*
-             * T5：**长播报切片**的开关。
+             * ───────── F8（1.3.13，卡在 1.3.15 重排+瘦身）─────────
              *
-             * 为什么把这个旋钮交给用户：切片能消灭"生成慢于播放"的句中垫底（引擎是串行的，
-             * 整段 40 秒要等整段合成完才开口），但**每片单独合成，跨句韵律会被打断** ——
-             * 听感是主观的，值不值由用户定。0 = 不切（回到整段合成）。
-             * 交互照旧：改完 blur / 回车才落盘，拖动过程中不写盘。
+             * 「悬浮窗里的文字说明太多太啰嗦」——
+             * 于是这张卡**不再有说明段落** 解释一律进悬停提示（`data-vb-tip`，1.3.7 的提示条），
+             * 页面上只留**状态**（一行）与**控件**（开关 / 唤醒词 / 没装时的下载按钮）。
+             * 位置也按用户要求挪到「播报音量」之后 —— 它管的是"怎么说话"，跟音量同类。
              */
-            card('chunk', [
-              cardHead('h', '长播报切片', h('span', {
-                key: 'v',
-                style: { fontSize: 11.5, fontWeight: 700, color: 'var(--dsw-alias-label-primary)' },
-              }, `${Number(shared.state && shared.state.chunkChars) || 0} 字`)),
-              hint('d', '把长句切成小片：B 片在合成时 A 片已经在播，机器忙时不会在句中垫底。'
-                + '代价是跨片韵律会被打断（每片重新起头），所以**默认关（0）**。'
-                + '**推荐 90** 够抗卡顿，又不至于一句一顿；填 0 = 不切。'),
-              h('div', { key: 'row', style: { display: 'flex', alignItems: 'center', gap: 6 } }, [
+            card('wake', [
+              cardHead('h', '语音唤醒', (() => {
+                const ws = state.wakeStatus || {};
+                const on = Boolean(state.wake && state.wake.enabled);
+                if (!on) return h('span', { key: 's', style: WAKE_TXT_IDLE }, '已关闭');
+                if (ws.installed === false) return h('span', { key: 's', style: WAKE_TXT_WARN }, '模型未装');
+                if (ws.ready) return h('span', { key: 's', style: WAKE_TXT_OK }, '在听');
+                if (ws.error) return h('span', { key: 's', style: WAKE_TXT_WARN }, '未就绪');
+                return h('span', { key: 's', style: WAKE_TXT_IDLE }, '待启动');
+              })()),
+              h('div', { key: 'row', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+                (() => {
+                  const on = Boolean(state.wake && state.wake.enabled);
+                  return h('button', {
+                    key: 't',
+                    type: 'button',
+                    style: on ? U.btnPrimary : U.btn,
+                    onClick: () => { void api.setWake({ enabled: !on }); },
+                    // 说明进悬停提示
+                    'data-vb-tip': on
+                      ? '点一下关闭：麦克风会被真正释放，KWS 进程也退出'
+                      : '点一下开启：常驻听唤醒词，只在本机判断，声音不落盘',
+                  }, on ? '已开启' : '已关闭');
+                })(),
+                h('span', { key: 'lbl', style: WAKE_LABEL }, '唤醒词：'),
                 h('input', {
-                  key: 'n',
-                  type: 'number',
-                  min: 0,
-                  max: 400,
-                  step: 10,
-                  value: chunkDraft === null ? (Number(shared.state && shared.state.chunkChars) || 0) : chunkDraft,
-                  onChange: (event) => setChunkDraft(event.target.value),
-                  onBlur: commitChunk,
-                  onKeyUp: (event) => { if (event.key === 'Enter') commitChunk(); },
-                  style: { ...INPUT_STYLE, flex: '0 0 92px', textAlign: 'center' },
+                  key: 'w',
+                  defaultValue: (state.wake && state.wake.word) || '轻语在吗',
+                  spellCheck: false,
+                  placeholder: '轻语在吗',
+                  'data-vb-tip': '说这句就把我唤醒（命中后一声短 beep）。只支持内置拼音表里的词，换不成会保留旧词。',
+                  style: { ...INPUT_STYLE, flex: '0 1 130px', minWidth: 88 },
+                  onBlur: (event) => {
+                    const next = String(event.target.value || '').trim();
+                    if (next && next !== (state.wake && state.wake.word)) void api.setWake({ word: next });
+                  },
+                  onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
                 }),
-                h('span', { key: 't', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  '下一次播报就生效（不用重启）'),
               ]),
+              // 模型没装时才出现：一个按钮 + 一行进度（页面上唯一允许出现的多字文案，因为它是**状态**）
+              (() => {
+                const ws = state.wakeStatus || {};
+                const model = ws.model || {};
+                const job = model.job || {};
+                if (ws.installed !== false && job.state !== 'running') return null;
+                const running = job.state === 'running';
+                return h('div', { key: 'model', style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
+                  h('button', {
+                    key: 'dl',
+                    type: 'button',
+                    style: { ...U.btn, opacity: running ? 0.65 : 1 },
+                    disabled: running,
+                    onClick: () => { void api.wakeModel(); },
+                    'data-vb-tip': '下载唤醒模型：约 4.8 MB，Apache-2.0，只下一份、纯本地；不下也不影响播报。',
+                  }, running ? `下载中 ${Number(job.percent) || 0}%` : '下载模型 4.8 MB'),
+                  h('span', { key: 'st', style: WAKE_TXT_WARN },
+                    running
+                      ? (job.file ? `正在下 ${String(job.file).replace(/-epoch.*/, '')}` : '准备中…')
+                      : (job.state === 'error' ? '⚠ 下载失败，点按钮重试' : '没模型时唤醒不会响')),
+                ]);
+              })(),
             ]),
 
             card('status', [
@@ -4135,6 +5045,8 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        // F8（1.3.13）：把客户端 ctx 存下来，**只在真要提交/转写时读**
+        pluginCtx = ctx;
         ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
           name: 'conversation.composer.dock',
           id: 'voice-breeze',

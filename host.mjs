@@ -1,5 +1,11 @@
 /**
- * dsh-voice-lilt — Host half (entry: host.mjs / 0.96.0)
+ * dsh-voice-lilt — Host half (entry: host.mjs / 1.3.9)
+ *
+ * A5-1（1.3.0）：**MiniMax 的音色设计接通**（`POST /v1/voice_design`：一段描述 → 一把新 `voice_id` + 一段试听）。
+ *                它与合成路是两个端点：请求只有 `prompt` + `preview_text`（≤500 字，试听按 2 元/万字符计费），
+ *                响应里的 `trial_audio` 是 **MP3 的十六进制串**（真机实测 13 秒 / 46 KB）。
+ *                所以：走 `runDesignVoice()`；落盘与投递**按魔数定容器**（`sniffAudioContainer`，只放行 wav/mp3）；
+ *                新 `voice_id` 当场写进该家 `voiceCatalogue`，否则用户造完就找不到它。契约见 `03` §2.9.16。
  *
  * G0（0.96.0）：`speak` 多了一次性风格参数（`emotion / speed / vol / pitch / voiceModify`）——
  *                只作用于这一次合成，不写盘、不要开关；底层 `resolveParams()` 早就按
@@ -52,17 +58,20 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdir, readFile, writeFile, appendFile, stat, rename, rm, readdir, unlink, utimes } from 'node:fs/promises';
-import { readFileSync, writeFileSync, readdirSync, createWriteStream, existsSync, statfsSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, createWriteStream, existsSync, statfsSync, statSync } from 'node:fs';
 import { spawn, execFile } from 'node:child_process';
 import { join, dirname, basename, isAbsolute, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { homedir } from 'node:os';
-import { cleanForSpeech, capText, createTts, ENGINE_KINDS, normalizeWav, pickCallStyle, resolveGenMode, GEN_MODES, mergeSegmentsDown, splitForChunking, voiceCatalogue, pickEngineVoice } from './lib/tts.mjs';
+import { fileURLToPath } from 'node:url';
+import { cleanForSpeech, capText, createTts, ENGINE_KINDS, normalizeWav, sniffAudioContainer, pickCallStyle, resolveGenMode, GEN_MODES, mergeSegmentsDown, splitForChunking, voiceCatalogue, pickEngineVoice, planLedgerEviction, mergeVoiceCatalogue, normalizeCatalogue, catalogueIds, mergeCatalogue, catalogueGroups } from './lib/tts.mjs';
 import { firstSpeakableSentence, buildSummaryLine } from './lib/tts.mjs';
 // G1（0.96.0）：生成页的落盘层。命名/去重/路径限制/原子记账都在这里，
 // 宿主只负责"合成 → 交给它"，自测脚本也能直接跑同一套。
-import { saveGeneratedWav, sanitizeGenName, withinDir, readGeneratedIndex, writeGeneratedIndex, reorderEntries, planTrashPrune, trashEntryTimeMs, TRASH_DEFAULT_MAX_BYTES, GEN_EXT } from './lib/generated.mjs';
+// A5-1（1.3.0）：落盘层升级成 `saveGeneratedAudio` —— 容器按魔数定（MiniMax 的音色设计回 MP3）。
+import { WakeSpotter, findModelDir } from './lib/kws.mjs';
+import { saveGeneratedAudio, saveGeneratedWav, sanitizeGenName, withinDir, readGeneratedIndex, writeGeneratedIndex, reorderEntries, planTrashPrune, trashEntryTimeMs, TRASH_DEFAULT_MAX_BYTES, GEN_EXT } from './lib/generated.mjs';
 
 /**
  * 安装引导的锁定清单（，M1）。
@@ -83,8 +92,58 @@ const TTS_TIERS = {
   q4_k: { label: 'Q4_K', file: 'breeze-tts-2-q4_k.gguf', sizeGb: 2.4, vramGb: 3, note: '明显压缩，长句可能发闷；4 GB 左右或核显用' },
 };
 
+/**
+ * F8：**唤醒模型的下载清单**。
+ *
+ * 为什么只下 4 个文件而不是官方那个 31 MB 整包：我们只用 int8 三件 + 词表（`lib/kws.mjs` 的 `findModelDir`
+ * 也只认这三件 + `tokens.txt`），**合计 4.82 MB** —— 下整包等于多下 26 MB 用不上的 fp32 权重。
+ *
+ * 为什么主源是 ModelScope：本机实测 —— `github.com` ECONNRESET（release 直链下不动）、
+ * `huggingface.co` 连接超时、`hf-mirror.com` 上没有这个 repo（404）；
+ * 只有 `modelscope.cn` 通（200，且支持 Range，能出进度）。镜像可经 `wake.modelBase` 覆盖。
+ * 许可 **Apache-2.0**（sherpa-onnx 官方 KWS 模型，作者 pkufool），落到本机就是普通文件，不联网也能用。
+ */
+const WAKE_MODEL = {
+  dir: 'sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01',
+  base: 'https://modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/resolve/master/',
+  license: 'Apache-2.0',
+  files: [
+    { name: 'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx', bytes: 4807159 },
+    { name: 'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx', bytes: 181025 },
+    { name: 'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx', bytes: 65208 },
+    { name: 'tokens.txt', bytes: 1627 },
+  ],
+};
+WAKE_MODEL.totalBytes = WAKE_MODEL.files.reduce((sum, one) => sum + one.bytes, 0);
+
 const TAG = '[voice-breeze]';
 const ROUTE_PREFIX = '/voice-breeze/';
+/**
+ * 1.3.9（A2）：诊断报告里要报"这是哪一版" —— 写一个常量比去读 package.json 稳
+ * 。
+ */
+const PLUGIN_VERSION = '1.3.15';
+
+/**
+ * 1.3.8：**播报音色池的三个合法值**。
+ * `all` = 我的在前 + 系统（老行为）；`mine` = 只自己造/复刻的；`system` = 只官方那 300+ 条。
+ * 只有"下拉里列什么"受它影响 —— 当前用的嗓子、合成、缓存键都不掺它（换了池不该重合成）。
+ */
+const VOICE_POOLS = new Set(['all', 'mine', 'system']);
+
+/**
+ * 1.3.9（F2）：**哪些会话事件算"正在录音"**。
+ *
+ * 只认"明确描述录音/转写"的词，**不认裸 `voice`** —— 我们这个插件自己的事件里就带 voice，
+ * 认了就变成"自己把自己静音"。命中就续命 `micHoldMs`；认不出 = 什么都不做（用户可能没装录音插件）。
+ */
+const MIC_EVENT_HINTS = [
+  'voice-input', 'voiceinput', 'voice_input',
+  'microphone', 'recording', 'record-start', 'record/start', 'record-stop',
+  'transcript', 'transcription', 'speech-to-text', 'speech_to_text',
+  'asr', 'stt',
+];
+
 
 const DEFAULTS = {
   baseUrl: 'http://127.0.0.1:8080',
@@ -107,12 +166,57 @@ const DEFAULTS = {
   // 1.0.9：生成的音频被**删掉**时先进 gen-trash（后悔药），这里管它最多占多大。
   // 超了就从"最先进桶的"开始删；0 = 不设上限（只留手动清空）。拍 128 MB。
   trashMaxBytes: TRASH_DEFAULT_MAX_BYTES,
+  /*
+   * 1.3.8：**播报用哪一类音色池**。
+   *
+   * 云端引擎（MiniMax）的音色天然分两类：自己造/复刻的（`voiceGroups.mine`）与官方那 300+ 条
+   * （`voiceGroups.system`）。全混在一个下拉里，328 条会把刚造的那把挤到最后一位 ——
+   * 生成页已经有「我的 / 系统」两档按钮，但那只影响**生成页**；播报（输入框下面那个下拉）还得翻。
+   * 这一位就是播报侧的同一件事：`all`（默认，我的排前面 + 系统）/ `mine` / `system`。
+   * 池子只**过滤下拉里能选什么**，不改"当前用的是哪把嗓子"；池里空了会回退到 `all` 并把回执带出来。
+   */
+  voicePool: 'all',
+  /*
+   * 1.3.9：**录音时自动静音**。
+   *
+   * 外放播报会被麦克风录进去（用语音输入时对方听见的是"我们自己在念"），所以要能"一开录先闭嘴"。
+   * **难点是信号从哪来** DSH 的语音输入是**独立插件**，用户可能没装、也可能装的是别的实现 ——
+   * 所以这里**不假设任何插件存在** 
+   *  · 主路径（可选信号）：订阅会话事件，`type` 命中一组"像录音"的关键字（见 `MIC_EVENT_HINTS`）
+   *    就把播报静音 `micHoldMs` 毫秒，每来一次事件续一次；认不出 → **什么都不做**（不是报错）。
+   *  · 兜底路径（永远可用）：面板「选项」页的「静音 10 秒」按钮 / `POST /state {micMuteMs}`。
+   * 任何一步出异常都只影响"这次没静音"，**绝不影响播报本身**（不做成前置闸门）。
+   */
+  /*
+   * F8：**桌面语音唤醒**。
+   *
+   * 已拍板的值都在这里：默认唤醒词「轻语在吗」/ 命中后**直接提交** / **一直听** / 播报时暂停监听 / 命中给短 beep。
+   * `enabled` **1.3.15 起默认 true**——
+   * 以前默认 false 是"常开麦克风必须用户亲手打开"的隐私考虑；用户自己要求改成开箱即听，
+   * 所以**面板上那个开关就是唯一且必须显眼的停用入口**（关掉 = 客户端停轨道 + 宿主 stop() worker）。
+   * 盘上已有 `state.json` 的老值优先（`restore()` 读盘，不改用户的显式选择）。
+   *
+   * `word` 只支持内置拼音表里的词（`lib/kws.mjs` 的 `WAKE_WORD_TOKENS`）：通用分词属于 P4。
+   * 换不成词时**保留旧词并记一条 `wake:word-unsupported`**，绝不拿错的词去听（那样会静默永远唤不醒）。
+   */
+  wake: {
+    enabled: true,
+    word: '轻语在吗',
+    mode: 'always',
+    submit: true,
+    windowMs: 8000,
+    kwsDir: '',
+    threshold: 0.25,
+  },
+  muteOnMic: true,
+  micHoldMs: 2500,
   // T5：长播报**切片**的片长（字）。0 = 不切（整段合成完再播）。
   // 切 40~70 字一片：B 片合成时 A 片已经在播，引擎串行的"整段等完"就没了（`10` §12 T5）。
   // 代价：跨片韵律会被打断（每片重新起头）。
   //
-  // 1.2.5用户改主意：**默认关掉（0）** —— 切片牺牲跨句连贯，不该替用户默认决定；
-  // 面板那句提示写「推荐 90」（够抗卡顿、又不至于一句一顿）。想开就填 90。
+  // 1.2.5用户改主意：**默认关掉（0）** —— 切片牺牲跨句连贯，不该替用户默认决定。
+  // **1.3.15整条停用** 「长播报切片不是特别有必要，隐藏掉停用」——
+  // 面板那张卡已删，行为由 `chunkMaxChars()` 恒定返回 0；字段留着只作程序化接口与将来恢复的锚点。
   chunkChars: 0,
   autoStartServer: true,
   startScript: '', // 首次安装由安装引导（tts_install）写入，不在代码里写死路径
@@ -138,6 +242,10 @@ const DEFAULTS = {
   // 注意：state.json 里已有 fallback 的旧安装不受影响——盘上的值覆盖代码默认值。
   fallback: 'authored',
   maxPending: 80,
+  /* 1.3.1：`gen` 这类条目（生成页 / 试听播放）自己的配额。
+   * 以前它们只受总数 80 约束 —— 队列被历史播报占满时，新入账的那条会被"先删 gen"的规则
+   * 当场踢掉，客户端随后请求 `/audio/<id>` 就是 404（"生成成功却不会自动播"）。 */
+  maxGenPending: 24,
   fixedText: '这轮跑完了，细节在正文。',
   // 全文念（script）下，**没有标记的叙述行也当旁白念**。默认开——模型偶尔忘写 `旁白：` 时，
   // 用户听到的是「旁白还在」而不是「旁白凭空消失」；状态栏/表格/代码这类有明显特征的照样跳过。
@@ -556,7 +664,8 @@ export function apply(ctx, config = {}) {
         .map((name) => (info.voicePrefix ? `${model}:${name}` : name));
       const known = Array.isArray(provider.knownVoices) ? provider.knownVoices : [];
       // 1.2.1：把"拉取清单"存下的整份目录也并进来 —— 生成页的音色下拉读的就是 `items`。
-      const catalogue = Array.isArray(provider.voiceCatalogue) ? provider.voiceCatalogue : [];
+      // 1.3.9（B2）：清单现在可能是 `{id, group, desc}` 记录（旧数据是字符串）；先归一化，再取 id
+      const catalogue = normalizeCatalogue(provider.voiceCatalogue);
       const items = voiceCatalogue(known, catalogue, presets);
       const mode = items.length ? 'list' : 'manual';
       const label = provider.label || provider.id || '云端引擎';
@@ -581,6 +690,166 @@ export function apply(ctx, config = {}) {
     }
 
     /**
+     * 1.3.9（B2）：**「我的 / 系统」两个 id 列表的唯一来源**。
+     *
+     * 优先从记录里的 `group` 派生；记录还没分组（1.3.8 及以前的数据）时才退回 `voiceGroups`。
+     * 这样"分组"只有一个写入口（记录），读的地方随便派生 —— 不会再出现 `195` 那种
+     * "POST /engine 忘了保 groups 就丢分组"的缝。
+     */
+    function groupsOfProvider(provider) {
+      const derived = catalogueGroups(normalizeCatalogue(provider && provider.voiceCatalogue));
+      if (derived.system.length || derived.mine.length) return derived;
+      const legacy = provider && provider.voiceGroups && typeof provider.voiceGroups === 'object' ? provider.voiceGroups : {};
+      return {
+        system: Array.isArray(legacy.system) ? legacy.system.slice(0, 400) : [],
+        mine: Array.isArray(legacy.mine) ? legacy.mine.slice(0, 400) : [],
+      };
+    }
+
+    /**
+     * 1.3.9（B2）：**读盘时的迁移** —— 老数据三种形状统一成 `{id, group, desc}`：
+     * ① 纯字符串数组（1.3.8 及以前，没有 group/desc）；
+     * ② 记录已经带 group，但只有旧 `voiceGroups` 知道归属；
+     * ③ 已经是完整记录（原样保留）。
+     * 只做"补空"，**不覆盖**已经写好的分组 —— 迁移必须可重复执行（每次启动都会跑）。
+     */
+    function migrateCatalogue(provider) {
+      const entries = normalizeCatalogue(provider && provider.voiceCatalogue);
+      const legacy = provider && provider.voiceGroups && typeof provider.voiceGroups === 'object' ? provider.voiceGroups : {};
+      const systemSet = new Set(Array.isArray(legacy.system) ? legacy.system.map((one) => String(one || '').trim()) : []);
+      const mineSet = new Set(Array.isArray(legacy.mine) ? legacy.mine.map((one) => String(one || '').trim()) : []);
+      for (const entry of entries) {
+        if (entry.group) continue;
+        if (systemSet.has(entry.id)) entry.group = 'system';
+        else if (mineSet.has(entry.id)) entry.group = 'mine';
+      }
+      return entries.slice(0, 400);
+    }
+
+    /**
+     * 1.3.8 / 1.3.9（A3）：**播报音色池的完整摘要** —— `/state.engine` 与 `tts_state` / 诊断共用一份。
+     *
+     * 三个池：`all`（我的在前 + 这家清单）/ `mine`（自己造、复刻）/ `system`（官方 300+）。
+     * 池子空而 `all` 非空时**回退 all** 并带 `fallback` 标志（下拉突然空白比"多列了"更像坏了）。
+     * 以前这段只写在 `/state` 的一大段内联 IIFE 里，模型（`tts_state`）看不到 ——
+     * 于是"该不该换池"只能靠猜；现在两处读同一个函数（`06` 坑 55 的老道理）。
+     */
+    /**
+     * 1.3.9（A2）：**一键诊断** —— 把"要看的十样东西"揉成一段纯文本。
+     *
+     * 为什么现在做：这台机器的 DSH 是桌面版，WebServer 只放行 Electron 渲染进程
+     * ，于是**取证变难了**。以后排障/发 issue/交接，
+     * 让用户点一下（或模型调 `tts_diag`）就能拿到：版本、运行起点、设置、引擎、池子、账目、
+     * `events.log` 尾部、像错误的那几行、`engine.log` 尾部 —— 不用再一句句问。
+     *
+     * **只读** 不合成、不写盘（除非 `save`），不碰设置。**不含任何密钥**（key 只说有没有）。
+     */
+    function diagReport(options = {}) {
+      const lines = Math.max(5, Math.min(300, Number(options.lines) || 40));
+      const tailOf = (file, n) => {
+        try {
+          return readFileSync(file, 'utf8').split(/\r?\n/).filter((one) => one.trim()).slice(-n);
+        } catch { return []; }
+      };
+      const pool = voicePoolSummary();
+      const prof = activeVoiceProfile();
+      const rec = (tts ? tts.engine : activeRecord()) || {};
+      const conf = engineConfig();
+      const provider = (conf.providers || []).find((one) => one && String(one.id) === String(rec.id)) || {};
+      const startedAt = new Date(Date.now() - Math.round(process.uptime() * 1000));
+      const entry = (() => { try { return basename(fileURLToPath(import.meta.url)); } catch { return 'host'; } })();
+      const eventsPath = join(dataDir(), 'events.log');
+      const engineLogPath = join(dataDir(), 'engine.log');
+      // "像错误"的行：只从尾巴里捞，避免把正常日志当错误（`audio:abort` 是中断不是错误，但它值得看一眼）
+      const bad = tailOf(eventsPath, 400)
+        .filter((one) => /(mediaerror|audio:abort|stream:error|server:timeout|voice:dropped|engine:exit|convert:error|gen:error|page:render-fail|engine:voice-delete-fail)/.test(one))
+        .slice(-8);
+      const caps = (tts && tts.caps) || {};
+      const capsBrief = {
+        kind: caps.kind,
+        pauseTag: caps.pauseTag || null,
+        emotions: Array.isArray(caps.emotions) ? caps.emotions.length : 0,
+        voiceSetting: Boolean(caps.voiceSetting),
+        designEndpoint: Boolean(caps.designEndpoint),
+        canDeleteVoice: Boolean(caps.canDeleteVoice),
+        maxChars: Number(caps.maxChars) || 0,
+      };
+      const rows = [
+        '===== dsh-voice-lilt 诊断 =====',
+        `生成于 ${new Date().toISOString()} · 插件 ${PLUGIN_VERSION} · 宿主入口 ${entry}`,
+        `进程 pid=${process.pid} · 启动于 ${startedAt.toISOString()} · 已跑 ${Math.round(process.uptime())} 秒`,
+        `数据目录 ${dataDir()}`,
+        '',
+        '--- 播报设置 ---',
+        `enabled=${!!cfg.enabled} fallback=${cfg.fallback} narration=${cfg.narrationMode} strength=${cfg.strength}`
+          + ` voice=${cfg.voice || '(设计)'} multiVoice=${!!cfg.multiVoice} profile=${cfg.voicePreset || '-'}`,
+        `scene=${activeSceneId() || '_default'} volume=${Number(cfg.volume)} chunkChars=${Number(cfg.chunkChars) || 0}`
+          + ` voicePool=${pool.pool} trashMaxBytes=${Number(cfg.trashMaxBytes)}`,
+        `maxChars(实际生效)=${effectiveMaxChars()} pending=${pendingLines.length} ledger=${ledger.size}`
+          + ` failure=${lastVoiceFailure ? `${lastVoiceFailure.count} 句 / ${lastVoiceFailure.reason}` : '无'}`,
+        '',
+        '--- 引擎 ---',
+        `active=${rec.id} kind=${rec.kind} label=${rec.label} model=${rec.model} base=${rec.baseUrl}`
+          + ` fallbackEngine=${conf.fallbackEngine || '-'}`,
+        `voiceMode=${prof.voiceMode} catalogue=${pool.catalogueSize}`
+          + (pool.currentInPool === null
+            ? ' pools=(本机引擎无清单，音色池不参与)'
+            : ` pools(我的/系统/全部)=${pool.counts.mine}/${pool.counts.system}/${pool.counts.all}`
+              + ` currentInPool=${pool.currentInPool}`)
+          + ` defaultVoice=${provider.defaultVoice || rec.defaultVoice || '-'}`,
+        `providers=${(conf.providers || []).map((one) => `${one.id}(${one.kind}, 目录 ${normalizeCatalogue(one.voiceCatalogue).length})`).join(' · ') || '(无)'}`,
+        `caps=${JSON.stringify(capsBrief)}`,
+        '',
+        `--- events.log 末尾 ${lines} 行 ---`,
+        ...tailOf(eventsPath, lines),
+        '',
+        '--- 尾巴里像错误的 8 行 ---',
+        ...(bad.length ? bad : ['(无)']),
+        '',
+        '--- engine.log 末尾 10 行 ---',
+        ...tailOf(engineLogPath, 10),
+      ];
+      return rows.join('\n');
+    }
+
+    function voicePoolSummary() {      const prof = activeVoiceProfile();
+      const rec = (tts ? tts.engine : activeRecord()) || {};
+      const provider = engineConfig().providers.find((one) => one && String(one.id) === String(rec.id)) || {};
+      const groups = groupsOfProvider(provider);
+      const all = Array.isArray(prof.items) ? prof.items : [];
+      const uniq = (list) => [...new Set(list
+        .map((one) => String((one && typeof one === 'object' ? (one.id || '') : one) || '').trim())
+        .filter(Boolean))].slice(0, 400);
+      const pools = {
+        all: uniq([...groups.mine, ...all]),
+        mine: uniq(groups.mine),
+        system: uniq(groups.system),
+      };
+      const pool = VOICE_POOLS.has(cfg.voicePool) ? cfg.voicePool : 'all';
+      const fallback = !pools[pool].length && pools.all.length > 0;
+      const current = String(cfg.voice || '').trim();
+      const items = fallback ? pools.all : pools[pool];
+      return {
+        pool,
+        fallback,
+        items,
+        counts: { all: pools.all.length, mine: pools.mine.length, system: pools.system.length },
+        /*
+         * 1.3.10：**池子不参与时别报"不在池里"**。
+         * 本机引擎（breeze）的 `activeVoiceProfile().items` 恒为空 → 三个池都是 0 条 →
+         * `items.includes(current)` 必然 false，于是每次 `tts_state` 都印「⚠ 当前嗓子不在这一池里」、
+         * 诊断也写着 `currentInPool=false`。可 breeze 下池子本来就不参与（它只筛云端那个下拉，
+         * 面板那张卡在 breeze 下也不渲染）—— 这是纯噪声，还会让人误判成"在云端且选错了嗓子"。
+         * 判据：**只有"这一池里真的能选东西"时，"在不在池里"才有意义**；不能选就给 null（字段缺省）。
+         */
+        currentInPool: items.length ? (!current || items.includes(current)) : null,
+        groups,
+        defaultVoice: String(provider.defaultVoice || rec.defaultVoice || ''),
+        catalogueSize: normalizeCatalogue(provider.voiceCatalogue).length,
+      };
+    }
+
+    /**
      * 1.2.1：**把"拉取清单"的结果记进 provider**。
      *
      * 以前「拉取清单」只 `setVoiceList()` 到引擎页的局部 state —— 于是生成页永远看不到（它读 `/engine.items`）。
@@ -588,21 +857,59 @@ export function apply(ctx, config = {}) {
      * 与 `knownVoices`（用过的那 24 个）分开存：后者会被 `rememberVoice()` 的"只留最近 24"反复截断，
      * 混在一起会让刚拉到的目录被下一句合成洗掉。
      */
-    async function rememberVoiceCatalogue(engineId, ids) {
-      const list = (Array.isArray(ids) ? ids : [])
-        .map((one) => String(one || '').trim())
-        .filter(Boolean);
-      if (!list.length) return 0;
+    async function rememberVoiceCatalogue(engineId, items) {
+      /*
+       * 1.3.9：入参从「一堆 id」换成**带分组的记录** `[{id, group, desc}]`。
+       * 分组与描述从这一刻起跟 id 存在同一条记录里 —— `voiceGroups` 不再是独立真相（读的时候现算）。
+       * 老调用方传字符串数组也能跑（`normalizeCatalogue()` 兼容），只是 group/desc 会是空的。
+       */
+      const incoming = normalizeCatalogue(items);
+      if (!incoming.length) return 0;
       const conf = engineConfig();
       const target = conf.providers.find((one) => one && String(one.id) === engineId);
       if (!target) return 0;
-      const uniq = [...new Set(list)].slice(0, 400);
-      const before = Array.isArray(target.voiceCatalogue) ? target.voiceCatalogue.length : 0;
-      target.voiceCatalogue = uniq;
+      /*
+       * 1.3.5：**合并，不是替换**。
+       *
+       * 原来这里是 `target.voiceCatalogue = uniq` —— 一次「拉取清单」就把
+       * `rememberDesignedVoice()` 刚塞进去的设计音色整个冲掉（事故现场：327 条系统音色 vs 1 条自己的）。
+       * 语义收进 `lib/tts.mjs` 的纯函数 `mergeCatalogue()`（旧的前面保留、新的按 id 合并、限长）。
+       */
+      const merged = mergeCatalogue(target.voiceCatalogue, incoming, 400);
+      target.voiceCatalogue = merged.list;
+      // 派生的分组视图：老代码（与 1.3.8 的池子）读 `voiceGroups` 时仍然有东西吃，但它**从记录算出来**
+      target.voiceGroups = catalogueGroups(merged.list);
       cfg.engine = { ...conf, providers: conf.providers };
       await persist();
-      note('engine:voice-catalogue', `id=${engineId} n=${uniq.length} was=${before}`);
-      return uniq.length;
+      note('engine:voice-catalogue', `id=${engineId} n=${merged.total} was=${merged.was} added=${merged.added}`);
+      return merged.total;
+    }
+
+    /**
+     * A5-1（1.3.0）：**新造出来的音色要当场进这家的清单**。
+     *
+     * 不这么做的话，用户刚花 13 秒造出来的 `tts-voice-…` 在音色下拉里根本看不到
+     * ——"造完就丢"是比"造不出来"更让人火大的一种失败（`06` 坑 34 的同族：
+     * 结果必须出现在用户能看见的地方）。
+     *
+     * 1.3.9（B2）起存的是 `{id, group:'generation', desc:''}`：**一条记录既当 id 又当分组**，
+     * 不再"id 数组 + 并行 voiceGroups 两处改"（那正是坑 61 / `195` 的病根）。
+     */
+    async function rememberDesignedVoice(engineId, voiceId) {
+      const id = String(voiceId || '').trim();
+      if (!id) return 0;
+      const conf = engineConfig();
+      const target = conf.providers.find((one) => one && String(one.id) === engineId);
+      if (!target) return 0;
+      // 新造的排最前面（用户马上要用它），同 id 只留一条
+      const rest = normalizeCatalogue(target.voiceCatalogue).filter((one) => one.id !== id);
+      const next = [{ id, group: 'generation', desc: '' }, ...rest].slice(0, 400);
+      target.voiceCatalogue = next;
+      target.voiceGroups = catalogueGroups(next);
+      cfg.engine = { ...conf, providers: conf.providers };
+      await persist();
+      note('design:voice', `id=${engineId} voice=${id} catalogue=${next.length}`);
+      return next.length;
     }
 
     /** A3：成功合成过的音色名记进 provider 的 `knownVoices`（按 provider 分桶、去重、只留最近 24 个）。 */
@@ -848,12 +1155,19 @@ export function apply(ctx, config = {}) {
           voiceMode: profile.voiceMode,
           vendor: profile.vendor,
           items: profile.items,
+          // 1.3.6 / 1.3.9（B2）：两组 id **从记录派生**（`group` 就写在每条记录里）；
+          // 老数据（1.3.8 及以前只有 id 数组 + 并行 groups）退回 `voiceGroups`
+          voiceGroups: groupsOfProvider(one),
           guidance: profile.guidance,
         });
       }
       const activeProfile = tts ? activeVoiceProfile() : { voiceMode: 'list', vendor: 'breeze', items: [], guidance: '' };
+      const activeProvider = conf.providers.find((one) => one && String(one.id) === String(live.id)) || null;
+      const activeGroups = activeProvider ? groupsOfProvider(activeProvider) : { system: [], mine: [] };
       return {
         active: conf.active,
+        // 1.3.6：生成页的「系统 / 我的」切换读这一份（当前引擎的两组 id）
+        voiceGroups: activeGroups,
         fallbackEngine: conf.fallbackEngine,
         effective: {
           id: live.id,
@@ -898,6 +1212,18 @@ export function apply(ctx, config = {}) {
             convert: Boolean(cap.convert),
             // B2：这家认哪些采样参数（面板「高级」区照它渲染，键名与工具参数一致）
             sampling: Array.isArray(cap.sampling) ? cap.sampling.slice(0, 12) : [],
+            /*
+             * 1.3.7：**A5-1 / A5-2 的两个能力位以前漏在这份白名单外**。
+             *
+             * `engineCaps()` 里明明写着 `designEndpoint` / `previewMaxChars` / `canDeleteVoice`，
+             * 但 `/engine` 快照只挑了一部分字段出去 → 面板拿不到，只好退化成"看 modes / 看 items 猜"。
+             * 后果是 `03` §2.9.16/§2.9.17 写的契约（"面板按 caps.designEndpoint 换文案"
+             * "按 caps.canDeleteVoice 渲染删除"）在界面那一侧根本没生效 —— 契约与实现漂了两次。
+             * 这里补齐，判据仍然只有一条：能力表的真相只在 `engineCaps()`。
+             */
+            designEndpoint: Boolean(cap.designEndpoint),
+            previewMaxChars: Number(cap.previewMaxChars) || 0,
+            canDeleteVoice: Boolean(cap.canDeleteVoice),
           };
         })(),
         voiceMode: activeProfile.voiceMode,
@@ -949,12 +1275,15 @@ export function apply(ctx, config = {}) {
             enabled: cfg.enabled,
             fallback: cfg.fallback,
             voice: cfg.voice,
+            // 1.3.8：播报侧的音色池（all / mine / system）
+            voicePool: VOICE_POOLS.has(cfg.voicePool) ? cfg.voicePool : 'all',
             strength: cfg.strength,
             multiVoice: Boolean(cfg.multiVoice),
             narrationMode: cfg.narrationMode,
             segmentGapMs: Number(cfg.segmentGapMs) >= 0 ? Number(cfg.segmentGapMs) : 500,
-            // T5：长播报切片片长（0 = 不切）。面板「选项」页那一格读它。
-            chunkChars: Number(cfg.chunkChars) || 0,
+            // T5：长播报切片片长。**1.3.15 起停用**，这里报的是**实际生效值**（恒 0）——
+            // 别报 `cfg.chunkChars`：盘上可能还留着 90，报出去就成了「界面说在切、其实没切」。
+            chunkChars: chunkMaxChars(),
             bufferSeconds: Number(cfg.bufferSeconds) >= 0 ? Number(cfg.bufferSeconds) : 2,
             toneInstructions: cfg.toneInstructions,
             installDir: cfg.installDir || '',
@@ -963,6 +1292,13 @@ export function apply(ctx, config = {}) {
             speakOnApproval: Boolean(cfg.speakOnApproval),
             volume: clampVolume(cfg.volume),
             voicePreset: String(cfg.voicePreset || ''),
+            // F8（1.3.13）：唤醒设置（整块落盘；归一化走 normWake，脏值不进盘）
+            wake: normWake(cfg.wake),
+            // 1.3.9（F2）：录音时静音的两个旋钮（开/关 + 静音窗口长度）。
+            // **注意** 静音状态本身（`micMutedUntil`）不落盘 —— 重启必须解除，
+            // 否则"重启后永远不响"是最难查的一类静音（`10` §1 第一条底线）。
+            muteOnMic: Boolean(cfg.muteOnMic),
+            micHoldMs: Number(cfg.micHoldMs) || 2500,
             controlsInPanel: Boolean(cfg.controlsInPanel),
             panel: {
               x: Number.isFinite(cfg.panel && cfg.panel.x) ? Number(cfg.panel.x) : 0,
@@ -1013,6 +1349,13 @@ export function apply(ctx, config = {}) {
           cfg.voicePreset = Object.prototype.hasOwnProperty.call(PRESET_VOICES, cfg.voice) ? cfg.voice : '';
         }
         if (typeof parsed?.controlsInPanel === 'boolean') cfg.controlsInPanel = parsed.controlsInPanel;
+        // 1.3.8：播报音色池（all / mine / system），非法值一律回 all
+        if (VOICE_POOLS.has(parsed?.voicePool)) cfg.voicePool = parsed.voicePool;
+        // 1.3.9（F2）：录音静音的开关与窗口长度（静音状态本身不落盘）
+        // F8（1.3.13）：唤醒设置（同一套归一化；旧盘没这个字段就走代码默认 = 关）
+        if (parsed?.wake && typeof parsed.wake === 'object') cfg.wake = normWake(parsed.wake, cfg.wake);
+        if (typeof parsed?.muteOnMic === 'boolean') cfg.muteOnMic = parsed.muteOnMic;
+        if (Number.isFinite(parsed?.micHoldMs)) cfg.micHoldMs = Math.max(500, Math.min(20000, Number(parsed.micHoldMs)));
         if (parsed?.panel && Number.isFinite(parsed.panel.x) && Number.isFinite(parsed.panel.y)) {
           cfg.panel = { x: Number(parsed.panel.x), y: Number(parsed.panel.y) };
         }
@@ -1044,6 +1387,40 @@ export function apply(ctx, config = {}) {
                 knownVoices: Array.isArray(one.knownVoices)
                   ? one.knownVoices.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim()).slice(-24)
                   : [],
+                /*
+                 * 1.3.7：**重启时别再把自己的音色清单洗掉**。
+                 *
+                 * 这份白名单原来只留 `knownVoices`，于是「拉取清单」拉到的那 300+ 条
+                 * （`voiceCatalogue`）与「我的 / 系统」分组（`voiceGroups`）**只要重启一次就没了**，
+                 * 而且下一次任何写盘都会把它们从 `state.json` 里一并抹掉（内存里已经没有这两个字段）。
+                 * 症状正是 `logs/191` 之后看到的"重启后我的档是空的、下拉里只剩那几把预置"。
+                 * 白名单漏字段是这个项目的老病（坑 40，第四次栽在同一类地方）——
+                 * 以后往 provider 上加字段，**两处白名单（POST /engine 与 restore）必须一起改**。
+                 */
+                voiceCatalogue: migrateCatalogue(one),
+                voiceGroups: (() => {
+                  const g = one.voiceGroups && typeof one.voiceGroups === 'object' ? one.voiceGroups : {};
+                  const clean = (list) => (Array.isArray(list)
+                    ? [...new Set(list.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim()))].slice(-400)
+                    : []);
+                  const groups = { system: clean(g.system), mine: clean(g.mine) };
+                  /*
+                   * 1.3.8老数据自愈：**有清单、却没分组**（1.3.6 之前拉的，或 `191` 那次被洗过）。
+                   * 这时把清单整体归进「系统」—— 官方 `get_voice` 的 `system_voice[]` 本来就占绝大多数，
+                   * 而且"没分组"的后果是「系统」池永远空、下拉只能退化成一锅端。判据只看"两组都空"，
+                   * 不覆盖已有分组（已有 mine 的一律不动）。
+                   * 1.3.9（B2）：这条兜底现在写进**记录**里（`group:'system'`），不再单独存一份 groups。
+                   */
+                  const entries = Array.isArray(one.voiceCatalogue) ? migrateCatalogue(one) : [];
+                  const derived = catalogueGroups(entries);
+                  if (derived.system.length || derived.mine.length) return derived;
+                  if (!groups.system.length && !groups.mine.length && entries.length) {
+                    // 老数据只有 id：整份归「系统」（这条兜底与 1.3.8 一致，只是落点换成记录）
+                    for (const entry of entries) entry.group = 'system';
+                    return catalogueGroups(entries);
+                  }
+                  return groups;
+                })(),
               }))
             : [];
           cfg.engine = {
@@ -1205,31 +1582,22 @@ export function apply(ctx, config = {}) {
     function remember(entry) {
       ledger.set(entry.id, entry);
       /*
-       * 1.2.4：**淘汰要分先后 —— 播报先留住**。
+       * 1.3.1：淘汰策略收进 `lib/tts.mjs` 的纯函数 `planLedgerEviction()`。
        *
-       * 以前一律"踢最旧的那条"。而面板生成的音频（`kind:'gen'`）一次能进好几条，
-       * 把播报条目挤出去之后，点「重播最新一轮」拿到的 id 就已经 404（表现为红字报错）。
-       * 现在：先淘汰 gen，再淘汰 pause，最后才动 speech；speech 另有 600 条的硬上限兜底。
+       * 老实现（1.2.4）用 `rank(a) - rank(b) || seq 差` 排序取"第一个受害者" —— **队列一满，
+       * 它挑中的恰恰是刚入账的那条 `gen`**（当时唯一的 gen、rank 0）。于是：
+       * 生成成功 → 返回 `play.id` → 客户端 50 ms 后请求 `/audio/<id>` → **404** →
+       * `<audio>` 报 `code=4 DEMUXER_ERROR_COULD_NOT_OPEN`，用户看到的是"生成好了但不会自动播"。
+       *
+       * 现在三条规则（细节见那个纯函数的注释）：分类配额 / 总量兜底 / **`keepId` 保护本次入账的那条**。
+       * 手写的那份 `pickVictim()` 不再保留 —— 同一语义只许有一处实现（`06` 坑 55）。
        */
-      const pickVictim = () => {
-        const done = [...ledger.values()].filter((item) => item.done);
-        if (!done.length) return null;
-        const order = { gen: 0, pause: 1, speech: 2 };
-        const rank = (item) => (order[item.kind] === undefined ? 1 : order[item.kind]);
-        return done.sort((a, b) => (rank(a) - rank(b)) || (a.seq - b.seq))[0];
-      };
-      let guard = 0;
-      while (ledger.size > cfg.maxPending && guard < 200) {
-        const victim = pickVictim();
-        if (!victim) break;
-        ledger.delete(victim.id);
-        guard += 1;
-      }
-      // 播报条目再多也给个绝对上限（防止长会话把内存吃掉）
-      const speeches = [...ledger.values()].filter((item) => item.kind === 'speech');
-      if (speeches.length > 600) {
-        speeches.sort((a, b) => a.seq - b.seq);
-        for (const one of speeches.slice(0, speeches.length - 600)) ledger.delete(one.id);
+      for (const id of planLedgerEviction([...ledger.values()], {
+        maxPending: cfg.maxPending,
+        maxGen: cfg.maxGenPending,
+        keepId: entry.id,
+      })) {
+        ledger.delete(id);
       }
       scheduleHistorySave();
     }
@@ -1300,6 +1668,36 @@ export function apply(ctx, config = {}) {
     let lastVoiceFailure = null;
     /** 客户端时间线的限速窗口（`/client-log` 用）。 */
     let clientLogWindow = { at: 0, count: 0 };
+    /*
+     * 1.3.9（F2）：**录音静音的到期时间**（毫秒时间戳）。0 = 没在静音。
+     * 只有这一个运行时变量，不落盘 —— 重启后自然解除（宁可多念一句，也不要"重启后永远不响"）。
+     */
+    let micMutedUntil = 0;
+    /** 同一类录音事件只记一次日志，别把 events.log 刷满。 */
+    let micNoteAt = 0;
+
+    /**
+     * 1.3.9（F2）：**录音信号 → 静音窗口**。认不出就安静地什么都不做。
+     * 判据：`type` 里命中 `MIC_EVENT_HINTS` 任一词（大小写不敏感）。
+     * 命中就把"静音到"往后推到 `now + micHoldMs`（录音通常会连续发多个事件，每来一次续一次）。
+     */
+    function maybeMicEvent(type) {
+      try {
+        if (!cfg.muteOnMic) return;
+        const raw = String(type || '').toLowerCase();
+        if (!raw) return;
+        const hit = MIC_EVENT_HINTS.find((one) => raw.includes(one));
+        if (!hit) return;
+        const hold = Math.max(500, Math.min(20000, Number(cfg.micHoldMs) || 2500));
+        micMutedUntil = Date.now() + hold;
+        const now = Date.now();
+        if (now - micNoteAt > 3000) {
+          micNoteAt = now;
+          note('mic:mute', `type=${type} hold=${hold}ms`);
+        }
+      } catch { /* 录音静音坏了也不能影响播报 */ }
+    }
+
 
     /** 后台拉起 BreezeTTS 并盯着探活；起来就 flush，超时就丢掉队列（记日志，不静音假象）。 */
 
@@ -1795,7 +2193,8 @@ export function apply(ctx, config = {}) {
        * ⚠ 这里**不能**再对"只有一块文本"提前 return —— 第一版就写了那个早退，于是最常见的情况
        * （一句话、没有 `[停顿N秒]`）根本不走切片，自测直接抓到。
        */
-      const chunkMax = Number(cfg.chunkChars) || 0;
+      // 1.3.15：切片已停用，这个值恒为 0（`chunkMaxChars()` 里有解释与恢复办法）
+      const chunkMax = chunkMaxChars();
       const results = [];
       for (const part of parts) {
         if (part.type === 'pause') {
@@ -2227,6 +2626,256 @@ export function apply(ctx, config = {}) {
       const n = Number(value);
       if (!Number.isFinite(n)) return 1;
       return Math.min(1, Math.max(0, Math.round(n * 100) / 100));
+    }
+
+    /**
+     * 找 `sherpa-onnx-node` 的目录（KWS worker 要用它）。
+     *
+     * 它不是本项目的依赖，是 **DSH 自己带进来的**（SenseVoice provider 依赖 `sherpa-onnx-node@1.13.8`），
+     * 所以只能按"DSH 装在哪"去猜。候选顺序：环境变量 → Electron 的 `resourcesPath` → 可执行文件同级
+     * → 工作目录。全都不中就返回空串，让 worker 再自己找一遍（它会用 DSH_APP_ROOT / require.resolve）。
+     */
+    function resolveSherpaModuleDir() {
+      const candidates = [];
+      if (process.env.DSH_APP_ROOT) candidates.push(join(process.env.DSH_APP_ROOT, 'node_modules', 'sherpa-onnx-node'));
+      try {
+        if (process.resourcesPath) candidates.push(join(process.resourcesPath, 'app', 'node_modules', 'sherpa-onnx-node'));
+      } catch { /* 不是 Electron 就没有 */ }
+      try { candidates.push(join(dirname(process.execPath), 'resources', 'app', 'node_modules', 'sherpa-onnx-node')); } catch { /* 忽略 */ }
+      try { candidates.push(join(process.cwd(), 'node_modules', 'sherpa-onnx-node')); } catch { /* 忽略 */ }
+      for (const one of candidates) {
+        try { if (existsSync(join(one, 'package.json'))) return one; } catch { /* 忽略 */ }
+      }
+      return '';
+    }
+
+    /**
+     * F8（1.3.13）：**唤醒词检测**的宿主侧句柄。
+     *
+     * 它自己不加载任何 native 代码 —— 只拉起 `lib/kws-worker.mjs` 子进程（sherpa-onnx 的原生 addon 活在那边，
+     * 崩了不会拖垮 DSH；见 `lib/kws.mjs` 的说明）。`kwsDir` / `modelDir` 每次用之前按 `cfg.wake` 现算，
+     * 这样用户在面板里改目录也能立刻生效，不用重启。
+     */
+    const wakeSpotter = new WakeSpotter({
+      workerPath: join(dirname(fileURLToPath(import.meta.url)), 'lib', 'kws-worker.mjs'),
+      moduleDir: resolveSherpaModuleDir(),
+      threshold: 0.25,
+      onLog: (kind, text) => note(kind, text),
+    });
+
+    /** 唤醒词的落地路径：`<dataDir>/kws`（或用户在 `wake.kwsDir` 指定的目录）+ 里面的模型目录。 */
+    function wakePaths() {
+      const root = (cfg.wake && cfg.wake.kwsDir) ? String(cfg.wake.kwsDir) : join(dataDir(), 'kws');
+      return { root, modelDir: findModelDir(root) };
+    }
+
+    /**
+     * F8（1.3.14）：`/wake/status` 与 `/state.wakeStatus` 共用的**唯一**快照。
+     *
+     * 为什么要收成一处：1.3.13 的 `/state` 只交了 `wakeSpotter.status()`，
+     * 里面**没有 `installed`**；而客户端"能不能开麦"的守卫读的正是 `wakeStatus.installed === false`。
+     * 于是把模型目录挪走后：`GET /wake/status` 老实回 `installed:false`，`/state` 却什么都不说
+     * → 守卫永不成立 → **麦克风照开、dock 小点照绿**，面板只能退到 `error` 那一句。
+     * 同一个事实有两个出口，就必须只有一个算法（同 `06` 坑 55 / 63）。
+     */
+    function wakeSnapshot() {
+      const { root, modelDir } = wakePaths();
+      wakeSpotter.kwsDir = root;
+      wakeSpotter.modelDir = modelDir || '';
+      return {
+        ok: true,
+        enabled: Boolean(cfg.wake.enabled),
+        word: cfg.wake.word,
+        mode: cfg.wake.mode,
+        submit: Boolean(cfg.wake.submit),
+        windowMs: Number(cfg.wake.windowMs) || 8000,
+        kwsDir: root,
+        modelDir: modelDir || '',
+        // 判据只认"真找到带 tokens.txt 的模型目录"，不认"目录还在"（见 lib/kws.mjs 的 findModelDir）
+        installed: Boolean(modelDir),
+        model: wakeModelStatus(),
+        ...wakeSpotter.status(),
+      };
+    }
+
+    /** F8（1.3.15）：唤醒模型下载任务的**唯一**进度对象（面板轮询 `/wake/status` 看它）。 */
+    const wakeJob = { state: 'idle', phase: '', dir: '', base: '', total: WAKE_MODEL.totalBytes, received: 0, percent: 0, file: '', fileAt: 0, message: '', startedAt: 0, finishedAt: 0 };
+
+    /**
+     * F8（1.3.15）：**唤醒模型的安装状态**（工具 + 面板共用；只读、不下载）。
+     *
+     * `installed` 与 `wakePaths().modelDir` 是两件事：后者是"能不能听"，前者是"这家装齐了没"。
+     * 判据只认**每个文件的字节数**（官方文件大小是固定的，比"文件存在"硬得多）。
+     */
+    function wakeModelStatus() {
+      const { root } = wakePaths();
+      const dir = join(root, WAKE_MODEL.dir);
+      const missing = WAKE_MODEL.files.filter((one) => {
+        try {
+          const size = statSync(join(dir, one.name)).size;
+          // **不能用"字节数完全相等"当判据** 同一个逻辑模型，不同上游/不同时间
+          // 打出来的 int8 权重会差几 KB —— 本机这份 encoder 是 4 777 666 B，ModelScope 现在给的是
+          // 4 807 159 B，两者都能正常唤醒（`kws-check` 11/11）。用精确值会把"能用"判成"没装"。
+          // 所以这里只挡**明显不对**的：小于期望 90%（截断）或小到不像文件。精确值只用于**我们自己下载后**的校验。
+          return size < Math.floor(one.bytes * 0.9) || size < 1024;
+        } catch { return true; }
+      }).map((one) => one.name);
+      return {
+        dir,
+        installed: missing.length === 0,
+        missing,
+        total: WAKE_MODEL.files.length,
+        bytes: WAKE_MODEL.totalBytes,
+        license: WAKE_MODEL.license,
+        base: String((cfg.wake && cfg.wake.modelBase) || WAKE_MODEL.base),
+        job: { ...wakeJob },
+      };
+    }
+
+    /** 下载一个文件（**不复用 `downloadTo`** 那个的进度是按单个文件算的，多文件会算错总数）。 */
+    async function downloadWakeFile(url, dest, onBytes) {
+      const res = await fetch(url, { redirect: 'follow' });
+      if (!res.ok || !res.body) throw new Error(`下载失败：HTTP ${res.status}`);
+      const counter = new Transform({
+        transform(chunk, _enc, cb) { onBytes(chunk.length); cb(null, chunk); },
+      });
+      await pipeline(Readable.fromWeb(res.body), counter, createWriteStream(dest));
+    }
+
+    /**
+     * 后台下载唤醒模型：逐文件写 `.part` → 校验字节数 → 改名 → 下一条。
+     * 已存在且字节数正确的**跳过**（重跑是安全的；换镜像重试也不会重下已好的）。
+     */
+    async function runWakeInstall(opts) {
+      const { root } = wakePaths();
+      const dir = join(root, WAKE_MODEL.dir);
+      const base = String((opts && opts.baseUrl) || (cfg.wake && cfg.wake.modelBase) || WAKE_MODEL.base).replace(/\/?$/, '/');
+      const startedAt = Date.now();
+      wakeJob.state = 'running';
+      wakeJob.phase = '准备目录';
+      wakeJob.dir = dir;
+      wakeJob.base = base;
+      wakeJob.total = WAKE_MODEL.totalBytes;
+      wakeJob.received = 0;
+      wakeJob.percent = 0;
+      wakeJob.file = '';
+      wakeJob.message = '';
+      wakeJob.startedAt = startedAt;
+      wakeJob.finishedAt = 0;
+      note('wake:model-start', `dir=${dir} base=${base}`);
+      try {
+        await mkdir(dir, { recursive: true });
+        for (const one of WAKE_MODEL.files) {
+          const dest = join(dir, one.name);
+          let have = -1;
+          try { have = statSync(dest).size; } catch { have = -1; }
+          if (have === one.bytes) { wakeJob.received += one.bytes; continue; }
+          wakeJob.phase = `下载 ${one.name}`;
+          wakeJob.file = one.name;
+          wakeJob.fileAt = wakeJob.received;
+          const tmp = `${dest}.part`;
+          await rm(tmp, { force: true });
+          let inFile = 0;
+          await downloadWakeFile(`${base}${one.name}`, tmp, (n) => {
+            inFile += n;
+            wakeJob.received = wakeJob.fileAt + inFile;
+            wakeJob.percent = Math.min(99, Math.round((wakeJob.received / wakeJob.total) * 100));
+          });
+          const got = statSync(tmp).size;
+          if (got !== one.bytes) throw new Error(`${one.name} 字节数不对（${got} ≠ ${one.bytes}）`);
+          await rename(tmp, dest);
+          wakeJob.received = Math.max(wakeJob.received, 0);
+        }
+        wakeJob.state = 'done';
+        wakeJob.phase = '完成';
+        wakeJob.received = wakeJob.total;
+        wakeJob.percent = 100;
+        wakeJob.file = '';
+        wakeJob.message = `唤醒模型已装好（${(WAKE_MODEL.totalBytes / 1048576).toFixed(2)} MB）`;
+        wakeJob.finishedAt = Date.now();
+        note('wake:model-done', `dir=${dir} ms=${Date.now() - startedAt}`);
+        // 之前可能因为缺模型 ensure 失败过：停掉（如果有）让下一次 push 重新拉起
+        try { wakeSpotter.stop(); } catch { /* 忽略 */ }
+      } catch (error) {
+        wakeJob.state = 'error';
+        wakeJob.phase = '失败';
+        wakeJob.message = String((error && error.message) || error);
+        wakeJob.finishedAt = Date.now();
+        note('wake:model-fail', wakeJob.message);
+      }
+      return { ...wakeJob };
+    }
+
+    /**
+     * 1.3.15：**长播报切片停用**。
+     *
+     * 行为恒为"整段合成"；`splitForChunking()` 与 `g0-g1` 的 T5 组**保留**当回归样本 ——
+     * 将来要恢复只改这一个函数，别去翻旧代码。盘上的 `chunkChars` 不清（只记一条 `chunk:disabled`）。
+     */
+    let chunkDisabledNoted = false;
+    function chunkMaxChars() {
+      const want = Number(cfg.chunkChars) || 0;
+      if (want > 0 && !chunkDisabledNoted) {
+        chunkDisabledNoted = true;
+        note('chunk:disabled', `was=${want} 1.3.15 起停用，按整段合成`);
+      }
+      return 0;
+    }
+
+    /**
+     * 换唤醒词：写关键词文件 + 重启 worker。
+     *
+     * **为什么必须重启** sherpa 的 spotter 在 `init` 时把关键词读进模型，没有热换接口。
+     * 失败时返回 `{ok:false}`，调用方保留旧词（宁可"没换成功"，也不能拿错的词去听）。
+     */
+    function applyWakeWord(word) {
+      const { root, modelDir } = wakePaths();
+      wakeSpotter.kwsDir = root;
+      wakeSpotter.modelDir = modelDir || '';
+      wakeSpotter.threshold = Number(cfg.wake && cfg.wake.threshold) || 0.25;
+      const out = wakeSpotter.writeKeywords(word);
+      if (out.ok) wakeSpotter.restart();
+      return out;
+    }
+
+    /**
+     * 开机后第一次真要听之前，把 `cfg.wake.word` 与盘上的关键词文件对齐一次（只跑一次）。
+     *
+     * 场景：用户上次把词改成 A 并存进 `state.json`，中间我们换过模型目录/删过文件，
+     * 这时关键词文件可能是旧的甚至是默认词 —— 不对齐就会"界面说 A、其实在听 B"。
+     */
+    let wakeWordSynced = false;
+    function ensureWakeKeywords() {
+      if (wakeWordSynced) return;
+      wakeWordSynced = true;
+      const out = applyWakeWord(String((cfg.wake && cfg.wake.word) || '轻语在吗'));
+      if (!out.ok) note('wake:word-unsupported', `word=${cfg.wake && cfg.wake.word} reason=${out.reason}`);
+      else note('wake:words', `word=${out.word}`);
+    }
+
+    /**
+     * F8（1.3.13）：唤醒设置的归一化 —— **唯一**一处校验。
+     *
+     * 盘上读回来的（`restore()`）与 `POST /state` 传进来的都走它：那两处是两份白名单，
+     * 历史上漏一处就"重启即丢"（`06` 坑 62 栽过五次）。字段加减只改这一个函数。
+     */
+    const WAKE_MODES = new Set(['always', 'focus']);
+    function normWake(input, base) {
+      const src = input && typeof input === 'object' ? input : {};
+      const prev = base && typeof base === 'object' ? base : {};
+      const rawWord = typeof src.word === 'string' ? src.word.trim().slice(0, 16) : '';
+      const word = rawWord || (typeof prev.word === 'string' && prev.word ? prev.word : '轻语在吗');
+      const windowRaw = Number.isFinite(Number(src.windowMs)) ? Number(src.windowMs) : prev.windowMs;
+      const thresholdRaw = Number.isFinite(Number(src.threshold)) ? Number(src.threshold) : prev.threshold;
+      return {
+        enabled: typeof src.enabled === 'boolean' ? src.enabled : Boolean(prev.enabled),
+        word,
+        mode: WAKE_MODES.has(src.mode) ? src.mode : (WAKE_MODES.has(prev.mode) ? prev.mode : 'always'),
+        submit: typeof src.submit === 'boolean' ? src.submit : prev.submit !== false,
+        windowMs: Math.max(3000, Math.min(20000, Number.isFinite(windowRaw) ? windowRaw : 8000)),
+        kwsDir: typeof src.kwsDir === 'string' ? src.kwsDir.trim() : String(prev.kwsDir || ''),
+        threshold: Math.max(0.05, Math.min(0.95, Number.isFinite(thresholdRaw) ? thresholdRaw : 0.25)),
+      };
     }
 
     /** 当前强度档（未知值一律回落到中档）。 */
@@ -3345,6 +3994,8 @@ export function apply(ctx, config = {}) {
         if (!sessionId || !event) return;
         if (alreadyHandled(event, via)) return;
         const type = event.type;
+        // 1.3.9（F2）：录音时静音 —— 认不出就什么都不做（用户可能没装语音输入插件）
+        maybeMicEvent(type);
         if (type === 'turn/start') {
           const fresh = {
             turn: event.data?.turn ?? 0,
@@ -4025,6 +4676,121 @@ export function apply(ctx, config = {}) {
       };
     }
 
+    /**
+     * A5-1（1.3.0）：**音色设计**（描述 → 一把新嗓子），MiniMax 的 `/v1/voice_design`。
+     *
+     * 与其它生成档的三处不一样，写在代码里免得下次又混：
+     *  1. **主产物是 `voice_id`**（可复用），音频只是它的试听；
+     *  2. 试听音频实测是 **mp3**，所以落盘走 `saveGeneratedAudio`（按魔数定扩展名），
+     *     `/gen/<name>.mp3` 与 `/audio/<id>` 都已按魔数发 content-type；
+     *  3. **不进缓存** 每调一次就是一把新嗓子，命中旧缓存等于骗人（坑 31 的反面）。
+     *
+     * 落盘许可照旧：`save !== true` 时**只试听**——试听音频写进 `cache/`（会被 LRU 收走），
+     * 不写用户的生成目录、不进列表。
+     */
+    async function runDesignVoice(input, opts = {}) {
+      const cap = (tts && tts.caps) || {};
+      const prompt = String(input.prompt || '').trim();
+      const previewText = String(input.text || '').trim();
+      const maxPreview = Number(cap.previewMaxChars) || 500;
+      if (!prompt) return { ok: false, code: 400, error: '设计音色需要一段描述（instructions：想让这把嗓子是什么样）' };
+      if (!previewText) return { ok: false, code: 400, error: '设计音色要一段试听文本（text：让它念这句给你听）' };
+      if (previewText.length > maxPreview) {
+        return { ok: false, code: 413, error: `试听文本太长（${previewText.length} 字，这家上限 ${maxPreview}）` };
+      }
+      const started = Date.now();
+      let made;
+      try {
+        made = await tts.designVoice({ prompt, previewText });
+      } catch (error) {
+        note('design:error', `engine=${tts.engine.id} ${(error && error.message) || error}`);
+        return { ok: false, code: 502, error: String((error && error.message) || error) };
+      }
+      const ms = Date.now() - started;
+      // 造出来就进清单（不然用户在下拉里找不到它）
+      await rememberDesignedVoice(tts.engine.id, made.voiceId);
+      /*
+       * 1.3.5：**造完要「激活」**。
+       *
+       * 官方对 `voice_generation` / `voice_cloning` 都有一句：「仅在成功用于语音合成后才可查询到」。
+       * 我们 design 拿到的只是它自带的 `trial_audio`，**从没通过 `t2a_v2` 合成过** ——
+       * 于是 `get_voice` 的 `voice_generation` 永远是空数组，「我的设计」组里也就什么都没有。
+       * 这里用新 id 合成一句短话（几十字，几乎不计费），把它**真正落到官方库里**。
+       * 失败只记 warn，不影响「音色已经造好」这件事。
+       */
+      let activated = false;
+      try {
+        await tts.synthesize(cleanForSpeech(previewText).slice(0, 40) || '你好', { voice: made.voiceId });
+        activated = true;
+        note('design:activate', `voice=${made.voiceId} ok`);
+      } catch (error) {
+        note('design:activate-fail', `voice=${made.voiceId} ${(error && error.message) || error}`);
+      }
+      let saved = null;
+      if (opts.save === true) {
+        try {
+          saved = await saveGeneratedAudio({
+            dir: generatedDir(),
+            base: sanitizeGenName(String(input.name || `音色-${String(made.voiceId).slice(-6)}`), '音色'),
+            buffer: made.audio,
+            ext: made.ext || '.mp3',
+            normalize: false,
+            meta: {
+              engineId: tts.engine.id,
+              engineKind: tts.engine.kind,
+              genMode: 'design',
+              voice: '',
+              voiceId: made.voiceId,
+              instructions: prompt,
+              text: previewText,
+              chars: previewText.length,
+              ms,
+              style: {},
+              source: opts.source === 'model' ? 'model' : 'user',
+            },
+          });
+        } catch (error) {
+          note('design:save-fail', String((error && error.message) || error));
+          return { ok: false, code: 500, error: String((error && error.message) || error) };
+        }
+        note('design:save', `${saved.file} voiceId=${made.voiceId} bytes=${saved.bytes} ms=${ms}`);
+      }
+      let playFile = '';
+      if (saved) playFile = saved.path;
+      else if (made.audio && made.audio.length) {
+        // 只试听：落在 cache/ 里，不碰用户的生成目录（LRU 会收走）
+        const key = createHash('sha1').update(`design|${made.voiceId}|${previewText}`).digest('hex').slice(0, 10);
+        playFile = join(cacheDir, `design-${key}${made.ext || '.mp3'}`);
+        await writeFile(playFile, made.audio).catch(() => { playFile = ''; });
+      }
+      const entry = opts.play === false || !playFile ? null : enqueueFile(playFile, {
+        text: `音色 ${made.voiceId}`,
+        chars: 0,
+        sessionId: opts.sessionId || '',
+        turnHint: opts.turnHint,
+      });
+      note('design:done', `voiceId=${made.voiceId} ext=${made.ext || '-'} bytes=${made.audio ? made.audio.length : 0} ms=${ms} saved=${Boolean(saved)} play=${entry ? entry.id : '-'}`);
+      return {
+        ok: true,
+        mode: saved ? 'saved' : 'preview',
+        genMode: 'design',
+        engine: tts.engine.id,
+        engineKind: tts.engine.kind,
+        voice: '',
+        voiceId: made.voiceId,
+        activated,
+        instructions: prompt,
+        chars: previewText.length,
+        ms,
+        durationMs: 0,
+        cached: false,
+        item: saved ? { ...saved, url: `${ROUTE_PREFIX}gen/${encodeURIComponent(saved.file)}` } : null,
+        url: entry ? `${ROUTE_PREFIX}audio/${entry.id}.wav` : '',
+        id: entry ? entry.id : '',
+        dir: generatedDir(),
+      };
+    }
+
     async function runGenerate(input, opts = {}) {
       const args = input && typeof input === 'object' ? input : {};
       const text = String(args.text || '').trim();
@@ -4057,6 +4823,17 @@ export function apply(ctx, config = {}) {
       const genMode = picked.mode;
       if (genMode === 'direction' && !picked.voice) {
         return { ok: false, code: 400, error: '指挥模式需要一个音色：库里挑一个，或改成设计模式' };
+      }
+      /*
+       * A5-1（1.3.0）：这家的「设计」是**独立端点**（描述 → 新 voice_id + 一段试听），
+       * 不是"用描述合成一段音频"。判据只看能力表 `caps.designEndpoint`，不猜 kind
+       * （引擎页当年按域名猜，域名一改就瞎 —— `06` 坑 23）。
+       */
+      if (genMode === 'design' && cap.designEndpoint === true) {
+        return runDesignVoice(
+          { prompt: picked.instructions, text, name: args.name },
+          { save: opts.save === true, source: opts.source, sessionId: opts.sessionId, turnHint: opts.turnHint, play: opts.play },
+        );
       }
       overrides.voice = picked.voice;
       if (picked.instructions) overrides.instructions = picked.instructions;
@@ -4173,6 +4950,12 @@ export function apply(ctx, config = {}) {
                 .map((one) => ({
                   id: String(one?.voice_id || '').trim(),
                   name: String(one?.voice_name || one?.voice_id || '').trim(),
+                  /*
+                   * A5-2（1.3.4）：把**音色描述**也带上。
+                   * 复刻 / 设计出来的音色没有 `voice_name`（官方只给 `description: string[]`），
+                   * 界面上只剩一串 `ttv-voice-2026…` —— 用户分不清哪个是哪个，删除也就无从下手。
+                   */
+                  desc: String((Array.isArray(one?.description) ? one.description[0] : '') || '').trim(),
                   group,
                 }))
                 .filter((one) => one.id);
@@ -4182,8 +4965,12 @@ export function apply(ctx, config = {}) {
                 ...pick(data.voice_generation, 'generation'),
               ];
               note('engine:voice-list', `${wanted} ${items.length} 条 http=${resp.status} code=${data?.base_resp?.status_code ?? '-'}`);
-              // 1.2.1：**拉到的清单要落进 provider**，否则生成页的音色下拉永远是空的。
-              const remembered = await rememberVoiceCatalogue(wanted, items.map((one) => one.id)).catch(() => 0);
+              /*
+               * 1.2.1：**拉到的清单要落进 provider**，否则生成页的音色下拉永远是空的。
+               * 1.3.9（B2）：直接把**带分组的记录**交给 `rememberVoiceCatalogue()` ——
+               * 以前这里先压成 id 数组、再单独塞一份 `voiceGroups`，两个写入口，坑就是这么来的。
+               */
+              const remembered = await rememberVoiceCatalogue(wanted, items).catch(() => 0);
               return sendJson(res, 200, { items, remembered, status: data?.base_resp || null });
             } catch (error) {
               return sendJson(res, 502, { error: String((error && error.message) || error) });
@@ -4191,7 +4978,7 @@ export function apply(ctx, config = {}) {
           }
           // 其余厂商没有清单接口：把预置 + 用过的直接给出去
           const profile = voiceProfile(provider);
-          return sendJson(res, 200, { items: profile.items.map((v) => ({ id: v, name: v, group: 'preset' })) });
+          return sendJson(res, 200, { items: profile.items.map((v) => ({ id: v, name: v, desc: '', group: 'preset' })) });
         }
 
         /* ───────── G1（0.96.0）：生成页。GET 列表 / 目录；POST 生成 · 改目录 · 重命名 · 删除 ───────── */
@@ -4481,6 +5268,9 @@ export function apply(ctx, config = {}) {
             mode: out.mode,
             genMode: out.genMode,
             voice: String(out.voice || ''),
+            // A5-1（1.3.0）：设计档的主产物 —— 新音色的 id（其它档为空串）。
+            // 面板用它显示"这把嗓子叫什么"，用户拿它去音色下拉或别处复用。
+            voiceId: String(out.voiceId || ''),
             play: { id: out.id, url: out.url },
             chars: out.chars,
             ms: out.ms,
@@ -4500,19 +5290,64 @@ export function apply(ctx, config = {}) {
           } catch {
             return sendJson(res, 400, { error: 'bad name' });
           }
-          if (!/\.wav$/i.test(name)) return sendJson(res, 400, { error: '只出 wav' });
+          if (!/\.(wav|mp3)$/i.test(name)) return sendJson(res, 400, { error: '只出 wav / mp3' });
+          const ext = /\.mp3$/i.test(name) ? '.mp3' : GEN_EXT;
           const base = name.slice(0, -4);
           // 只认"洗干净之后还是自己"的名字：挡掉 `..`、路径分隔符、奇怪字符（`sanitizeGenName` 会删非法字符）
           if (!base || sanitizeGenName(base, '') !== base) return sendJson(res, 400, { error: 'bad name' });
           const dir = generatedDir();
-          const file = join(dir, `${base}${GEN_EXT}`);
+          const file = join(dir, `${base}${ext}`);
           if (!withinDir(dir, file)) return sendJson(res, 400, { error: '路径越界' });
           const raw = await readFile(file).catch(() => null);
           if (!raw) return sendJson(res, 404, { error: '没有这个文件' });
-          const buf = normalizeWav(raw);
+          // 只有 wav 需要捋容器；mp3 原样发（按魔数给 content-type，别一律 audio/wav）
+          const sniff = sniffAudioContainer(raw);
+          const buf = sniff.ext === '.wav' || !sniff.ext ? normalizeWav(raw) : raw;
           const trimmed = raw.length - buf.length;
-          note('gen:serve', `${base}${GEN_EXT} bytes=${buf.length}${trimmed > 0 ? ` trimmed=${trimmed}` : ''}`);
-          return sendWav(req, res, buf, `gen:${base}${GEN_EXT}`);
+          const mime = sniff.mime && sniff.mime !== 'application/octet-stream' ? sniff.mime : 'audio/wav';
+          note('gen:serve', `${base}${ext} bytes=${buf.length}${trimmed > 0 ? ` trimmed=${trimmed}` : ''}`);
+          return sendWav(req, res, buf, `gen:${base}${ext}`, mime);
+        }
+
+        /*
+         * ───────── A5-2（1.3.3）：删除一把自己造的音色 ─────────
+         *
+         * `POST /voice-breeze/engine/voice {id, voiceId, voiceType}` → 打该 provider 的 `/v1/delete_voice`。
+         * 三条硬约束：① 只删 `voice_cloning` / `voice_generation`（系统音色谁都不能删，官方限制）；
+         * ② **删除不可恢复**，所以界面要两下确认（`10` §12）；③ 删成功后**本地 `voiceCatalogue` 也要剔除**，
+         * 否则音色下拉里还留着一条已经死掉的 id，用户选它只会 404。
+         */
+        if (path === '/engine/voice') {
+          if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method' });
+          const body = await readBody(req);
+          const wanted = String(body?.id || '').trim();
+          const voiceId = String(body?.voiceId || '').trim();
+          const voiceType = String(body?.voiceType || '').trim();
+          if (!wanted) return sendJson(res, 400, { ok: false, error: 'id 必填（哪一条引擎）' });
+          if (!voiceId) return sendJson(res, 400, { ok: false, error: 'voiceId 必填' });
+          const provider = engineConfig().providers.find((one) => one && String(one.id) === wanted);
+          if (!provider) return sendJson(res, 404, { ok: false, error: '没有这个 provider' });
+          const kindName = coerceKind(provider.kind, provider.baseUrl);
+          if (kindName !== 'minimax') return sendJson(res, 400, { ok: false, error: '这家引擎不支持删除音色' });
+          const solo = createTts({ cfg, cacheDir, logger: ctx.logger, provider: recordFor(provider) });
+          try {
+            const out = await solo.deleteVoice({ voiceId, voiceType });
+            const conf = engineConfig();
+            const target = conf.providers.find((one) => one && String(one.id) === wanted);
+            if (target && Array.isArray(target.voiceCatalogue)) {
+              // 1.3.9（B2）：记录形状是 `{id, group, desc}`，删的时候按 id 过滤；分组自动跟着走
+              target.voiceCatalogue = normalizeCatalogue(target.voiceCatalogue)
+                .filter((one) => one.id !== out.voiceId);
+              target.voiceGroups = catalogueGroups(target.voiceCatalogue);
+              cfg.engine = { ...conf, providers: conf.providers };
+              await persist();
+            }
+            note('engine:voice-delete', `id=${wanted} voice=${out.voiceId} type=${out.voiceType}`);
+            return sendJson(res, 200, { ok: true, ...out });
+          } catch (error) {
+            note('engine:voice-delete-fail', `id=${wanted} voice=${voiceId} ${(error && error.message) || error}`);
+            return sendJson(res, 502, { ok: false, error: String((error && error.message) || error) });
+          }
         }
 
         /* ───────── （A2）/ （A3）：引擎切换。GET 看快照；POST 改 active / fallbackEngine / providers ───────── */
@@ -4543,7 +5378,20 @@ export function apply(ctx, config = {}) {
                   knownVoices: Array.isArray(before?.knownVoices) ? before.knownVoices : [],
                   // 1.2.1：拉下来的整份音色目录同理 —— 它是**服务端拿到的**事实，
                   // 别让一次"保存引擎设置"把它洗掉（白名单漏字段是这个项目的老病，坑 40）。
-                  voiceCatalogue: Array.isArray(before?.voiceCatalogue) ? before.voiceCatalogue : [],
+                  // 1.3.9（B2）：读盘时顺手迁移成 `{id, group, desc}` 记录（老字符串数组也认）
+                  voiceCatalogue: migrateCatalogue(before || {}),
+                  /*
+                   * 1.3.8：**分组也要留住**。
+                   * 以前这份白名单只保 `voiceCatalogue`，于是用户在「引擎」页点一次保存
+                   * （或面板任何一次 `POST /engine`），`voiceGroups` 就没了 —— 表现是「我的 / 系统」
+                   * 两档突然全空、音色池退回一锅端。分组同样是"服务端拿到过的事实"，只认 `before`。
+                   * 这是白名单老病（坑 40 / 62）在 `POST` 这一侧的第五次，两处白名单必须一起改。
+                   *
+                   * 1.3.9（B2）：**它不再是两个独立的字段** —— 清单记录本身就带 group，
+                   * `migrateCatalogue()` 把老 `voiceGroups` 补进记录里，这里只写一份；
+                   * `voiceGroups` 由记录派生（老客户端仍能读，但它已经不是真相）。
+                   */
+                  voiceGroups: catalogueGroups(migrateCatalogue(before || {})),
                   // P2：这一家的风格参数（洗过白名单；空对象就落空对象，表示"用厂商默认"）
                   style: coerceStyle(raw?.style),
                 };
@@ -4586,6 +5434,100 @@ export function apply(ctx, config = {}) {
             }
             return sendJson(res, 200, await engineSnapshot());
           }
+        }
+
+        /* ───────── F8（1.3.13）：唤醒词检测 ─────────
+         * 三条很薄的接口，**不碰播报链** 
+         *  · `GET  /wake/status`            → 装没装 / 词是什么 / worker 起没起（客户端画小点用它）
+         *  · `POST /wake/pcm?session=`      → **body 就是 16 kHz 单声道 PCM16 小端字节**（约 10 KB/320 ms），
+         *    命中回 `{ok:true, hit:true, keyword}`，否则 `{ok:true, hit:false}`
+         *  · `POST /wake/reset?session=`    → 丢掉这个会话的流（换会话 / 重新开始听 / 长时间没声音）
+         * 为什么用裸字节而不是 WAV 或 base64：这一条**每秒要发三次**，多一层包装就是三倍的解析开销；
+         * 与 `/convert` 的"裸字节 + query 参数"是同一个先例。
+         */
+        if (path === '/wake/status') {
+          if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method' });
+          // 与 `/state.wakeStatus` **同一份**快照（1.3.14 起收口，见 `wakeSnapshot()`）
+          return sendJson(res, 200, wakeSnapshot());
+        }
+
+        if (path === '/wake/pcm') {
+          if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method' });
+          if (!cfg.wake.enabled) {
+            // 关了就直接丢音频（客户端那边理论上也停了麦克风，这里是第二道闸）
+            return sendJson(res, 200, { ok: true, hit: false, disabled: true });
+          }
+          // 第一次真要听之前，把盘上的唤醒词设置与关键词文件对齐一次
+          // （开机后 `cfg.wake.word` 来自 state.json，而关键词文件可能是上一版留下的）
+          ensureWakeKeywords();
+          const session = String(url.searchParams.get('session') || 'default').slice(0, 80);
+          let buffer = null;
+          try {
+            buffer = await readRawBody(req, 512 * 1024);
+          } catch (error) {
+            return sendJson(res, 413, { ok: false, hit: false, error: String((error && error.message) || error) });
+          }
+          if (!buffer || !buffer.length) return sendJson(res, 400, { ok: false, hit: false, error: '没有收到音频字节' });
+          const { root, modelDir } = wakePaths();
+          wakeSpotter.kwsDir = root;
+          wakeSpotter.modelDir = modelDir || '';
+          try {
+            const hits = await wakeSpotter.push(session, buffer);
+            if (!hits.length) return sendJson(res, 200, { ok: true, hit: false });
+            // 命中：**这里只回答"听见了"**，收话/转写/提交全在客户端（音频不落盘、不进账目）
+            return sendJson(res, 200, { ok: true, hit: true, keyword: hits[0].keyword, hits });
+          } catch (error) {
+            const message = String((error && error.message) || error);
+            // 失败不致命：这一小段没听见而已，下一段照旧（`10` §1 第一条底线）
+            if (!wakeSpotter.error) wakeSpotter.error = message;
+            return sendJson(res, 200, { ok: false, hit: false, error: message });
+          }
+        }
+
+        if (path === '/wake/reset') {
+          if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method' });
+          const session = String(url.searchParams.get('session') || 'default').slice(0, 80);
+          wakeSpotter.reset(session);
+          return sendJson(res, 200, { ok: true });
+        }
+
+        /*
+         * F8：**下载唤醒模型**（面板那张卡上的按钮）。
+         * 与 `/wake/pcm` 一样是"做一件事就回"，进度由 `/wake/status` 的 `model.job` 反映 ——
+         * 下载本身是后台任务，绝不让请求挂着等 4.8 MB。
+         */
+        if (path === '/wake/model') {
+          if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method' });
+          if (wakeJob.state === 'running') return sendJson(res, 200, { ok: true, running: true, model: wakeModelStatus() });
+          const st = wakeModelStatus();
+          if (st.installed) return sendJson(res, 200, { ok: true, installed: true, model: st });
+          void runWakeInstall({});
+          return sendJson(res, 200, { ok: true, started: true, model: wakeModelStatus() });
+        }
+
+        /*
+         * 1.3.9（A2）：**诊断导出**。
+         * `GET /diag?lines=40` → text/plain（直接看/复制）；
+         * `GET /diag?save=1` → 写一份 `<dataDir>/diag-<时间戳>.txt`，回 `{ok, file, chars}`。
+         * 面板「选项」页那张「诊断」卡就是点这个。
+         */
+        if (path === '/diag') {
+          if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method' });
+          const lines = Number(url.searchParams.get('lines')) || 40;
+          const text = diagReport({ lines });
+          if (url.searchParams.get('save') === '1') {
+            const file = join(dataDir(), `diag-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`);
+            try {
+              await mkdir(dataDir(), { recursive: true });
+              await writeFile(file, text, 'utf8');
+            } catch (error) {
+              return sendJson(res, 500, { ok: false, error: String((error && error.message) || error) });
+            }
+            note('diag:save', `file=${basename(file)} chars=${text.length}`);
+            return sendJson(res, 200, { ok: true, file, chars: text.length });
+          }
+          res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+          return res.end(text);
         }
 
         if (path === '/state') {
@@ -4662,7 +5604,8 @@ export function apply(ctx, config = {}) {
             }
             // 1.0.9：垃圾桶容量上限（字节；0 = 不限）。改小之后**立刻**淘汰一次，
             // 否则要等下一次删除才生效，用户会觉得"改了没用"。
-            // T5：片长（0 或 20~400）。改完**下一次播报**就生效，不用重启。
+            // T5：片长（0 或 20~400）。**1.3.15 起停用**——字段照旧收（老客户端/程序化调用不报错），
+            // 但 `chunkMaxChars()` 恒定返回 0，所以"写进去也不生效"；`/state` 回的也是 0。
             if (Number.isFinite(body.chunkChars) && body.chunkChars >= 0) {
               cfg.chunkChars = Math.min(400, Math.round(Number(body.chunkChars)));
               dirty = true;
@@ -4676,6 +5619,55 @@ export function apply(ctx, config = {}) {
             if (typeof body.voicePreset === 'string') {
               const want = body.voicePreset.trim();
               cfg.voicePreset = Object.prototype.hasOwnProperty.call(PRESET_VOICES, want) ? want : '';
+              dirty = true;
+            }
+            /*
+             * 1.3.8：播报音色池 —— `all` / `mine` / `system`。
+             * 只影响"下拉里列什么"，**不改当前嗓子**（所以这里不碰 cfg.voice，也不清缓存）。
+             */
+            // F8（1.3.13）：唤醒设置（部分更新）。换词要**重启 KWS worker** ——
+            // 关键词是 init 时读进模型的，没有热换接口（`lib/kws.mjs` 的 `restart()`）。
+            if (body.wake && typeof body.wake === 'object') {
+              const before = normWake(cfg.wake);
+              const next = normWake({ ...before, ...body.wake }, before);
+              const wordChanged = next.word !== before.word;
+              // 顺序要紧：**先写词、写不成就不改状态** —— 否则会出现"界面说要听 A、worker 其实在听 B"
+              // 这种最难查的错位（状态与行为各说一套）。写不成时保留旧词，只记一条日志。
+              if (wordChanged) {
+                const out = applyWakeWord(next.word);
+                if (!out.ok) {
+                  note('wake:word-unsupported', `word=${next.word} reason=${out.reason}`);
+                  next.word = before.word;
+                }
+              }
+              cfg.wake = next;
+              wakeSpotter.threshold = next.threshold;
+              dirty = true;
+              note('wake:set', `enabled=${next.enabled} word=${next.word} mode=${next.mode} submit=${next.submit} threshold=${next.threshold}`);
+              if (!next.enabled) wakeSpotter.stop();
+            }
+            if (typeof body.voicePool === 'string' && VOICE_POOLS.has(body.voicePool.trim())) {
+              cfg.voicePool = body.voicePool.trim();
+              dirty = true;
+              note('voice:pool', cfg.voicePool);
+            }
+            /*
+             * 1.3.9（F2）：**手动静音**（面板那个「静音 10 秒」按钮走这里）。
+             * `micMuteMs` 是"从现在起静音多少毫秒"，0 = 立刻解除；**不落盘**（重启自然解除）。
+             * 同时支持 `muteOnMic` / `micHoldMs` 两个持久旋钮（那是"自动"那一半）。
+             */
+            if (Number.isFinite(body.micMuteMs)) {
+              const ms = Math.max(0, Math.min(600000, Number(body.micMuteMs)));
+              micMutedUntil = ms > 0 ? Date.now() + ms : 0;
+              note('mic:mute-manual', `${ms}ms`);
+            }
+            if (typeof body.muteOnMic === 'boolean') {
+              cfg.muteOnMic = body.muteOnMic;
+              dirty = true;
+              note('mic:auto', cfg.muteOnMic ? 'on' : 'off');
+            }
+            if (Number.isFinite(body.micHoldMs)) {
+              cfg.micHoldMs = Math.max(500, Math.min(20000, Math.round(Number(body.micHoldMs))));
               dirty = true;
             }
             if (body.panel && Number.isFinite(body.panel.x) && Number.isFinite(body.panel.y)) {
@@ -4700,12 +5692,22 @@ export function apply(ctx, config = {}) {
             engineKind: String((tts && tts.engine && tts.engine.kind) || 'breeze'),
             engineStarting: Boolean(serverStarting),
             segmentGapMs: Number(cfg.segmentGapMs) >= 0 ? Number(cfg.segmentGapMs) : 500,
-            // T5：长播报切片片长（0 = 不切）。面板「选项」页那一格读它。
-            chunkChars: Number(cfg.chunkChars) || 0,
+            // T5：长播报切片片长。**1.3.15 起停用**，这里报的是**实际生效值**（恒 0）——
+            // 别报 `cfg.chunkChars`：盘上可能还留着 90，报出去就成了「界面说在切、其实没切」。
+            chunkChars: chunkMaxChars(),
             bufferSeconds: Number(cfg.bufferSeconds) >= 0 ? Number(cfg.bufferSeconds) : 2,
             controlsInPanel: Boolean(cfg.controlsInPanel),
             volume: clampVolume(cfg.volume),
             voicePreset: String(cfg.voicePreset || ''),
+            // F8（1.3.13）：唤醒设置 + KWS 实时状态（客户端据此画 dock 小点、判断能不能开）
+            wake: normWake(cfg.wake),
+            // 1.3.14：与 `/wake/status` 同一份快照 —— **必须**带 `installed`，客户端的开麦守卫读它
+            wakeStatus: wakeSnapshot(),
+            // 1.3.9（F2）：录音静音 —— 面板据此画按钮的"静音中"状态
+            micMuted: Date.now() < micMutedUntil,
+            micMuteMs: Math.max(0, micMutedUntil - Date.now()),
+            muteOnMic: Boolean(cfg.muteOnMic),
+            micHoldMs: Number(cfg.micHoldMs) || 2500,
             panel: {
               x: Number.isFinite(cfg.panel && cfg.panel.x) ? Number(cfg.panel.x) : 0,
               y: Number.isFinite(cfg.panel && cfg.panel.y) ? Number(cfg.panel.y) : 0,
@@ -4715,11 +5717,41 @@ export function apply(ctx, config = {}) {
             cfgScale: cfg.cfgScale,
             voiceUp: await tts.healthy(),
             // （A3）：客户端据 `engine.kind/voiceMode` 决定音色下拉还列不列本机音色（`15` §4.9）
+            /*
+             * 1.3.7：**云端引擎的音色也交出去**。
+             *
+             * 以前这里只给 `id/kind/label/voiceMode`，于是 dock 的音色下拉在云端下只能写一句
+             * 「音色在面板「引擎」页里选」—— 用户要换嗓子得先开面板、翻页签、找下拉，三步。
+             * 而 `/engine` 快照里早就有 `items`（拉清单 + 用过的 + 预置），只是没走这条最短路径。
+             *
+             * 现在带上 `items`（当前引擎自己的音色 id 列表，最多 400）、`voiceGroups`
+             * 与 `defaultVoice`（标记"引擎默认"那一项）。`voiceMode==='manual'` 时 `items` 为空，
+             * 客户端仍然显示原来那句指路，行为不变。
+             */
             engine: {
               id: tts.engine.id,
               kind: tts.engine.kind,
               label: tts.engine.label,
               voiceMode: activeVoiceProfile().voiceMode,
+              /*
+               * 1.3.9（A3 / B2）：这一段改成读 `voicePoolSummary()` —— 与 `tts_state`、诊断共用一份实现。
+               * 以前它是内联的，模型看不到池子；而且分组的来源散在三处（记录 / voiceGroups / 现算）。
+               * 现在：`items` = **当前池**里能选的那些，`pools` = 三个池的计数，
+               * `voiceGroups` = 从记录派生的两组 id（老客户端照旧能读），`poolFallback` = 空池回退标志。
+               */
+              ...(() => {
+                const summary = voicePoolSummary();
+                return {
+                  items: summary.items,
+                  voiceGroups: summary.groups,
+                  defaultVoice: summary.defaultVoice,
+                  voicePool: summary.pool,
+                  poolFallback: summary.fallback,
+                  pools: summary.counts,
+                  currentInPool: summary.currentInPool,
+                  catalogueSize: summary.catalogueSize,
+                };
+              })(),
             },
             starting: serverStarting,
             pending: pendingLines.length,
@@ -4759,14 +5791,24 @@ export function apply(ctx, config = {}) {
         if (path === '/pending') {
           const session = url.searchParams.get('session') || '';
           const sinceRaw = url.searchParams.get('since');
-          if (sinceRaw === null) return sendJson(res, 200, { seq, items: [] });
+          // 1.3.9（F2）：静音窗口**两条分支都要带** —— 刷新页面后的第一拍也要知道"现在该不该闭嘴"
+          const micState = () => ({
+            micMuted: Date.now() < micMutedUntil,
+            micMuteMs: Math.max(0, micMutedUntil - Date.now()),
+          });
+          if (sinceRaw === null) return sendJson(res, 200, { seq, items: [], ...micState() });
           const since = Number(sinceRaw) || 0;
           const items = [...ledger.values()]
             // session 为空的条目是"广播"（提问/审批提醒，拿不到会话 id 时），任何会话都该收到
             .filter((e) => e.seq > since && (!session || e.session === session || !e.session))
             .sort((a, b) => a.seq - b.seq)
             .map(mapLedgerEntry);
-          return sendJson(res, 200, { seq, items });
+          /*
+           * 1.3.9（F2）：**静音窗口**随每次轮询带给客户端（500 ms 一次，正好够快）。
+           * 客户端拿到 true 就 `pause()` 当前那段，false 就续播 —— 不丢条目、不重新合成。
+           * 老宿主/老客户端都没有这个字段：读不到就当 false（不静音），行为与以前一致。
+           */
+          return sendJson(res, 200, { seq, items, ...micState() });
         }
 
         // 消息尾部的重播按钮用 —— 按 messageId 找到那一轮的账目
@@ -5045,7 +6087,13 @@ export function apply(ctx, config = {}) {
          * 同时留痕：请求进来记 `audio:req <tag> range=…`；正常写完记 `audio:send`；
          * **连接在写完之前就断了**记 `audio:abort`（这行是"浏览器中途放弃"的直接证据，以前完全没有）。
          */
-        function sendWav(req, res, buf, tag) {
+        /**
+         * 给浏览器的整段音频（A5-1 起也发 mp3）。
+         *
+         * `mime` 必须由**数据本身**决定，不能一律 `audio/wav` —— 音色设计的试听音频实测是 MP3，
+         * 标成 wav 浏览器就按 PCM 解，出来是杂音（`06` 坑 25 / 56 同一类错）。
+         */
+        function sendWav(req, res, buf, tag, mime = 'audio/wav') {
           const total = buf.length;
           const rangeRaw = String((req.headers && req.headers.range) || '').trim();
           let status = 200;
@@ -5091,7 +6139,7 @@ export function apply(ctx, config = {}) {
             });
           }
           const headers = {
-            'content-type': 'audio/wav',
+            'content-type': mime,
             'content-length': body.length,
             'cache-control': 'no-store',
             'accept-ranges': 'bytes',
@@ -5122,10 +6170,18 @@ export function apply(ctx, config = {}) {
              * `normalizeWav()` 对"只有 fmt + data"的标准文件**原样返回**（缓存里 374 个文件里 366 个原样不动，
              * 只有 8 个 MiniMax 产出的被裁剪），所以这里可以无条件调，不必看引擎类型。
              */
-            const buf = normalizeWav(raw);
-            const trimmed = raw.length - buf.length;
-            note('audio:serve', `${id} ${why} bytes=${buf.length}${trimmed > 0 ? ` trimmed=${trimmed}` : ''}`);
-            return sendWav(req, res, buf, `${id}:${why}`);
+            /*
+             * A5-1（1.3.0）：**账目里现在可能躺着 mp3**（音色设计的试听音频就是 mp3）。
+             * 所以这里不再一律 `normalizeWav` + `audio/wav`，而是按魔数决定：
+             * 是 wav 才捋容器、按 `sniff.mime` 报 content-type；认不出才退回老行为。
+             */
+            const sniff = sniffAudioContainer(raw);
+            const isWav = sniff.ext === '.wav' || !sniff.ext;
+            const buf = isWav ? normalizeWav(raw) : raw;
+            const trimmed = isWav ? raw.length - buf.length : 0;
+            const mime = sniff.mime && sniff.mime !== 'application/octet-stream' ? sniff.mime : 'audio/wav';
+            note('audio:serve', `${id} ${why} bytes=${buf.length}${trimmed > 0 ? ` trimmed=${trimmed}` : ''}${isWav ? '' : ` mime=${mime}`}`);
+            return sendWav(req, res, buf, `${id}:${why}`, mime);
           };
 
           // ① 已完成（含缓存命中）：整段给出去，带 content-length，浏览器可 seek
@@ -5276,6 +6332,7 @@ export function apply(ctx, config = {}) {
       let offSaveVoice;
       let offState;
       let offCard;
+      let offDiag;
       let offGenerate;
       let offQuestion;
       let offApproval;
@@ -5955,6 +7012,23 @@ export function apply(ctx, config = {}) {
               engineHints: { type: 'array', items: { type: 'string' } },
               enginePlaybook: { type: 'array', items: { type: 'string' } },
               engineSupport: { type: 'string' },
+              /*
+               * 1.3.9（A3）：把**播报音色池**也交给模型。
+               * 以前池子只活在界面上（`/state.engine`），模型想在"用户让你换一把嗓子"时
+               * 知道自己正处在哪一池、这一池里有没有东西，只能靠猜。
+               */
+              voicePool: { type: 'string' },
+              voicePools: {
+                type: 'object',
+                properties: {
+                  all: { type: 'number' },
+                  mine: { type: 'number' },
+                  system: { type: 'number' },
+                },
+              },
+              voicePoolSize: { type: 'number' },
+              currentVoiceInPool: { type: 'boolean' },
+              voiceCatalogueSize: { type: 'number' },
             },
           },
           render: (args, value) => {
@@ -5970,6 +7044,11 @@ export function apply(ctx, config = {}) {
               `嗓门=${v.voice || '设计模式'}`,
               v.engine && v.engine !== 'breeze' ? `引擎=${v.engineLabel || v.engine}` : '',
               v.engineSupport ? `支持=${v.engineSupport}` : '',
+              // A3：池子的三行摘要（只在云端引擎有意义；breeze 下三项都是 0，不显示）
+              v.voicePool && (v.voicePools && (v.voicePools.all || 0) > 0)
+                ? `音色池=${v.voicePool}（我的${(v.voicePools || {}).mine || 0}/系统${(v.voicePools || {}).system || 0}）`
+                : '',
+              v.voicePool && v.currentVoiceInPool === false ? '⚠ 当前嗓子不在这一池里' : '',
               v.enginePlaybook && v.enginePlaybook.length ? `手册${v.enginePlaybook.length}条` : '',
               v.engineVoiceMode === 'manual' ? '⚠ 该引擎没有音色清单，音色选项已隐藏' : '',
             ].filter(Boolean);
@@ -6011,11 +7090,175 @@ export function apply(ctx, config = {}) {
             engineHints: engineHints(),
             enginePlaybook: enginePlaybookLines(),
             engineSupport: engineSupportLine(),
+            // A3（1.3.9）：播报音色池 —— 与界面、诊断同一份实现（`voicePoolSummary()`）
+            ...(() => {
+              const pool = voicePoolSummary();
+              return {
+                voicePool: pool.pool,
+                voicePools: pool.counts,
+                voicePoolSize: pool.items.length,
+                // 1.3.10：`null` = 这一池不参与（本机引擎没有清单）→ 交给 stripUndefined 省略掉；
+                // 模型看到"没有这个字段"比看到 false 更接近事实（false 会被读成"你选错了嗓子"）。
+                currentVoiceInPool: pool.currentInPool,
+                voiceCatalogueSize: pool.catalogueSize,
+              };
+            })(),
           });
         },
       });
 
       /* ───────── ：角色卡 / 音色表 的实时读取（提示词里那份可能已被改过） ───────── */
+
+      /*
+       * 1.3.9（A2）：**`tts_diag`** —— 与 `GET /diag` 同一份报告（`diagReport()`）。
+       * 给模型用：用户说"怎么不响了 / 帮我看看到底怎么了"时，一次拿到十样东西，
+       * 不用一句句问；也给交接和发 issue 用。**只读**，不合成、不出声。
+       */
+      try {
+        problems.push('tool: start tts_diag');
+        offDiag = ctx.tools.register({
+          name: 'tts_diag',
+          description: [
+            '只读：导出一份**诊断报告**（纯文本）—— 版本与运行起点、当前播报设置、引擎与能力表、',
+            '播报音色池的计数、账目条数、`events.log` 尾部、尾巴里像错误的那几行、`engine.log` 尾部。',
+            '**何时用** 用户报"没声音 / 播到一半断了 / 换引擎后不对 / 想让你看看机器上现在到底什么状态"，',
+            '或你要给我（下一个人）交接时。它不会改动任何设置、不合成、不出声。',
+            '`save:true` 会把报告写进数据目录（`diag-<时间戳>.txt`）并返回路径 —— **只在用户要文件时才传**。',
+            '报告里**不含任何密钥**（只报有没有）。',
+          ].join(''),
+          parameters: {
+            type: 'object',
+            properties: {
+              lines: { type: 'number', description: '`events.log` 取末尾多少行，默认 40，夹在 5~300' },
+              save: { type: 'boolean', description: 'true = 写一份文件到数据目录并返回路径；不传 = 只在返回体里给文本' },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                chars: { type: 'number' },
+                lines: { type: 'number' },
+                saved: { type: 'boolean' },
+                file: { type: 'string' },
+                text: { type: 'string' },
+              },
+            },
+            render: (args, value) => {
+              const v = value || {};
+              if (!v.ok) return [{ type: 'text', text: `诊断失败：${v.note || '未知原因'}` }];
+              const head = v.saved && v.file
+                ? `🩺 诊断已存成 ${basename(String(v.file))}（${v.chars} 字）`
+                : `🩺 诊断生成好了（${v.chars} 字 · ${v.lines} 行日志）`;
+              return [{ type: 'text', text: head }, { type: 'text', text: String(v.text || '').slice(0, 4000) }];
+            },
+          },
+          async execute(args) {
+            const wantSave = Boolean(args && args.save === true);
+            const lines = Number(args && args.lines) || 40;
+            const text = diagReport({ lines });
+            if (!wantSave) {
+              return { ok: true, chars: text.length, lines: Math.round(lines), saved: false, text };
+            }
+            try {
+              await mkdir(dataDir(), { recursive: true });
+              const file = join(dataDir(), `diag-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`);
+              await writeFile(file, text, 'utf8');
+              note('diag:save', `via=tool chars=${text.length}`);
+              return { ok: true, chars: text.length, lines: Math.round(lines), saved: true, file, text };
+            } catch (error) {
+              return { ok: false, note: String((error && error.message) || error) };
+            }
+          },
+        });
+      } catch (error) {
+        problems.push(`tool: start tts_diag failed: ${(error && error.message) || error}`);
+      }
+
+      /*
+       * F8：**唤醒模型的安装**。
+       *
+       * 与 `tts_install` 的分工：那个装的是"发声引擎"（几 GB，要显存）；这个只装"听唤醒词"的
+       * 4.82 MB 小模型，不需要显卡、不影响播报。**装之前必须问用户一句**（要联网），
+       * 所以这里只提供能力，许可写在提示词里（`WAKE_MODEL_RULE`）。
+       */
+      try {
+        problems.push('tool: start tts_wake_setup');
+        const offWakeSetup = ctx.tools.register({
+          name: 'tts_wake_setup',
+          description: [
+            '桌面语音唤醒的**模型**（约 4.82 MB，Apache-2.0，来自 ModelScope 的 sherpa-onnx 官方 KWS 模型）：看状态 / 下载。',
+            '`action:"status"` 只读，报「装没装 / 缺哪几个文件 / 总字节 / 目录 / 下载进度」，不联网。',
+            '`action:"install"` 后台下载那 4 个文件（逐文件 `字节数校验` 后落盘，已存在且大小对的会跳过；重跑安全）。',
+            '**调用 `install` 之前必须已经问过用户**并得到同意（这是联网下载）：把「约 4.8 MB、只下一份、纯本地、不下也不影响播报」讲清楚。',
+            '装完 `/state.wakeStatus.installed` 会变 true，面板那张「语音唤醒」卡的状态就正常了；**用户需要刷新页面**才会重新判定。',
+          ].join(''),
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['status', 'install'], description: 'status = 只看状态；install = 开始下载（会先问用户）' },
+              baseUrl: { type: 'string', description: '可选：覆盖下载源（默认 ModelScope 那个 repo 的 resolve 前缀）' },
+            },
+            required: ['action'],
+            additionalProperties: false,
+          },
+          output: {
+            schema: {
+              type: 'object',
+              properties: {
+                ok: { type: 'boolean' },
+                installed: { type: 'boolean' },
+                missing: { type: 'array' },
+                total: { type: 'number' },
+                bytes: { type: 'number' },
+                license: { type: 'string' },
+                dir: { type: 'string' },
+                base: { type: 'string' },
+                job: { type: 'object' },
+                started: { type: 'boolean' },
+                running: { type: 'boolean' },
+                note: { type: 'string' },
+              },
+            },
+            render: (args, value) => {
+              const v = value || {};
+              if (!v.ok) return [{ type: 'text', text: `🛰 唤醒模型：${v.note || '失败'}` }];
+              const mb = ((v.bytes || 0) / 1048576).toFixed(2);
+              const job = v.job || {};
+              const tail = job.state === 'running'
+                ? ` · 下载中 ${job.percent || 0}%${job.file ? `（${job.file}）` : ''}`
+                : (job.state === 'error'
+                  ? ` · ⚠ ${String(job.message || '').slice(0, 90)}`
+                  : (job.state === 'done' ? ' · 刚装好' : ''));
+              const head = v.installed
+                ? `🛰 唤醒模型：已装（${mb} MB，${v.license || ''}）`
+                : `🛰 唤醒模型：**没装**（缺 ${(v.missing || []).length}/${v.total || 4} 个文件，共 ${mb} MB，${v.license || ''}）`;
+              const lines = [`${head}${tail}`, `目录：${v.dir || ''}`];
+              if (!v.installed && (v.missing || []).length) lines.push(`缺：${(v.missing || []).join('、')}`);
+              if (!v.installed && !v.started && !v.running) lines.push('要装就调 `tts_wake_setup {action:"install"}`（**先问过用户**）。');
+              return [{ type: 'text', text: lines.join('\n') }];
+            },
+          },
+          async execute(args) {
+            const action = String((args && args.action) || 'status').trim();
+            if (action === 'install') {
+              const st = wakeModelStatus();
+              if (st.installed) return { ok: true, installed: true, ...st };
+              if (wakeJob.state === 'running') return { ok: true, installed: false, running: true, ...st };
+              void runWakeInstall({ baseUrl: args && args.baseUrl });
+              // 让回执里带上"已经在跑"的相位，而不是空任务的 idle
+              await new Promise((done) => setTimeout(done, 80));
+              return { ok: true, installed: false, started: true, ...wakeModelStatus() };
+            }
+            if (action !== 'status') return { ok: false, note: `不认识的 action：${action}` };
+            return { ok: true, ...wakeModelStatus() };
+          },
+        });
+      } catch (error) {
+        problems.push(`tool: start tts_wake_setup failed: ${(error && error.message) || error}`);
+      }
 
       try {
         problems.push('tool: start tts_card');
@@ -6098,6 +7341,9 @@ export function apply(ctx, config = {}) {
           '`design` = 不要音色、让引擎按 `instructions` 现造一把嗓子（BreezeTTS 的 VOICE DESIGN，`seed` 决定抽到哪一把）；',
           '`clone` = 用给定音色、**不发指令**（VOICE CLONE）；`direction` = 给定音色 + 指令（VOICE DIRECTION，必须给音色）。',
           '当前引擎有没有这几种模式，看 `/engine` 快照的 `caps.modes`，别假设云端也认。',
+          '**云端的设计档不一样**（`caps.designEndpoint: true` 的那几家，如 MiniMax）：这一档是"描述 → 一把新嗓子"，',
+          '`instructions` 是音色描述、`text` 变成**试听文本**（上限见 `previewMaxChars`，MiniMax 是 500 字），',
+          '返回体带 `voiceId` —— **那才是主产物**，音频只是试听；新音色会当场进这家的音色清单。',
         ].join(''),
         parameters: {
           type: 'object',
@@ -6191,6 +7437,15 @@ export function apply(ctx, config = {}) {
                   + ' 去面板「生成」页点哪条播哪条',
               }];
             }
+            // A5-1（1.3.0）：设计档的主产物是 `voice_id`，不是那段试听音频
+            if (v.voiceId) {
+              return [{
+                type: 'text',
+                text: `🆕 造了一把新嗓子：${v.voiceId}`
+                  + `${v.mode === 'saved' ? ` · 试听已存成 ${v.file}` : ' · 试听只播了一遍（没落盘）'}`
+                  + ' · 已经进这家的音色清单，想用它直接把这个 id 填进音色那一格',
+              }];
+            }
             if (v.mode === 'saved') {
               return [{
                 type: 'text',
@@ -6227,6 +7482,9 @@ export function apply(ctx, config = {}) {
           return stripUndefined({
             status: 'queued',
             mode: out.mode,
+            genMode: out.genMode,
+            // A5-1：设计档的主产物（其它档没有）
+            voiceId: out.voiceId || undefined,
             file: out.item ? out.item.file : undefined,
             dir: out.item ? out.dir : undefined,
             chars: out.chars,
@@ -6403,6 +7661,18 @@ export function apply(ctx, config = {}) {
             '生成页（面板里）是用户自己动手的地方：你在那里生成的成品会带 `source:"model"` 进列表，供用户回填参数微调。',
           ].join('\n');
 
+          /*
+           * F8：**唤醒模型的下载许可**。
+           * 与上面那条同源：能力默认允许，但**联网下载必须用户点头**；提示词只说标准，
+           * "现在装没装"一律走 `tts_wake_setup`（`06` 坑 18：当前值不许写进提示词）。
+           */
+          const WAKE_MODEL_RULE = [
+            '**桌面语音唤醒的模型（约 4.82 MB，Apache-2.0）没装时** `tts_wake_setup {action:"status"}` 会说缺哪几个文件。',
+            '不要自己下、也不要假装它已就绪 —— **先问用户一句** 「要不要现在下这份唤醒模型？约 4.8 MB，只下一份、纯本地，不下也不影响播报」，',
+            '用户同意后再 `tts_wake_setup {action:"install"}`，然后用 `status` 报一次进度（别反复刷）。',
+            '装完让用户刷新页面，`wakeStatus.installed` 才会翻过来。',
+          ].join('\n');
+
           // 角色扮演：一套统一的优先级链，**不再按 cast 是否为空分叉**（历史提示词残留会导致自相矛盾）
           if (cfg.fallback === 'roleplay') {
             const lines = ['## 语音播报（角色扮演）', '本会话处于角色扮演模式，语音播报开启。'];
@@ -6416,6 +7686,7 @@ export function apply(ctx, config = {}) {
             ].join('\n'));
             lines.push(ENGINE_MARKER_RULE);
             lines.push(GENERATE_RULE);
+            lines.push(WAKE_MODEL_RULE);
             if (cfg.narrationMode === 'script') {
               lines.push('**朗读方式：照本念** —— 插件按标记切分正文，**不会调用模型重写**。');
               lines.push([
@@ -6535,6 +7806,7 @@ export function apply(ctx, config = {}) {
               '正文照常写给用户看：句子写完整、分段清楚就行；**不要**写「旁白：」「角色名：」这类标记（那是角色扮演的写法），也不要把路径、堆栈、表格塞进要念的句子里。',
               '代码、命令、表格照旧放在正文里——插件会自动跳过它们。',
               GENERATE_RULE,
+              WAKE_MODEL_RULE,
               '**若 `tts_state.fallback` 与这里写的不一致，以它为准**（设置可能在会话中途被改过；不一致时按它的档位行事）。',
             ].join('\n');
           }
@@ -6547,6 +7819,7 @@ export function apply(ctx, config = {}) {
             '**硬规则** 每一轮给出最终答复时，必须调用一次 `speak(text)`，没有例外（除非它返回 muted）。不要用“这轮只是回答问题／只是查资料／不算结论”说服自己跳过。',
             ENGINE_MARKER_RULE,
             GENERATE_RULE,
+            WAKE_MODEL_RULE,
             // **AI 说档也不能写死"当前强度"**——和角色扮演档一样，提示词会陈旧（`10` §3.4 / Q24 / Q27 的同一原则）。
             // 这里只给三档标准表，当前档位一律指向 `tts_state` 与 `speak` 的返回。
             cfg.fallback === 'authored'
@@ -6692,6 +7965,7 @@ export function apply(ctx, config = {}) {
         offSaveVoice?.();
         offState?.();
         offCard?.();
+        offDiag?.();
         offGenerate?.();
         offRoute?.();
         offSection?.();

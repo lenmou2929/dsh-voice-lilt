@@ -31,3 +31,11 @@
 
 本仓库在文档中提到上述项目名称，**仅用于说明兼容性与使用前提**，不表示任何隶属、赞助或背书关系。
 各名称与商标归各自权利人所有。
+
+--------------------------------------------------------------------------------
+唤醒词检测模型：sherpa-onnx-kws-zipformer-wenetspeech-3.3M（2024-01-01）
+  作者：pkufool / k2-fsa（sherpa-onnx 项目）
+  许可：Apache License 2.0
+  来源：https://www.modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01
+  说明：不在本仓库内分发；首次使用「语音唤醒」时由插件按需下载（int8 权重 + 词表，约 4.82 MB），
+        下载后为本机文件，推理全部在本机完成。
